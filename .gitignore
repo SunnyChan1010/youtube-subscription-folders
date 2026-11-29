@@ -21,5 +21,6 @@ AGENT_CONTEXT.md
 .cursorrules
 .agentrules
 CODE_RULES.md
+CHROMEWEBSTORE.md
 *.rules.md
 *.local.md

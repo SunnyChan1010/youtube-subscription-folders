@@ -1,7 +1,7 @@
 /**
  * audit_code_rules.js - Automated Code Review & Architectural Rule Checker
  *
- * Verifies that the codebase strictly conforms to all 6 core rules in CODE_RULES.md:
+ * Verifies that the codebase strictly conforms to all 10 core rules in CODE_RULES.md:
  * [Rule 1] System action button filtering in all channel ingestion points
  * [Rule 2] Chrome MV3 & CSP compliance (no inline event handlers)
  * [Rule 3] 100% local default assets (zero external CDN dependency)
@@ -71,6 +71,15 @@ jsFilesForInline.forEach(f => {
     const m = line.match(/<[a-z0-9_-]+[^>]*\s(on[a-z]{3,15})\s*=\s*["']/i);
     if (m) {
       recordError('Rule 2 - MV3 CSP', path.relative(rootDir, f), idx + 1, `Inline event handler '${m[1]}' found inside DOM string template.`);
+    }
+
+    // Enforce CJK IME composition safety on custom Enter keydown handlers
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('//') && !trimmed.startsWith('*') && /\.\s*(?:key|code)\s*===\s*['"]Enter['"]/.test(line)) {
+      const nearbyWindow = lines.slice(idx, idx + 5).join('\n');
+      if (!nearbyWindow.includes('isComposing') || !nearbyWindow.includes('229')) {
+        recordError('Rule 2 - CJK IME Safety', path.relative(rootDir, f), idx + 1, "Custom Enter key handler must guard against IME composition via 'e.isComposing || e.keyCode === 229'.");
+      }
     }
   });
 });
@@ -164,6 +173,7 @@ if (fs.existsSync(gitignorePath)) {
     'PROJECT_METRICS_AUDIT.md',
     'AGENT_CONTEXT.md',
     'CODE_RULES.md',
+    'CHROMEWEBSTORE.md',
     '.agentrules'
   ];
   for (const req of requiredIgnores) {
@@ -189,6 +199,7 @@ try {
     'PROJECT_METRICS_AUDIT.md',
     'AGENT_CONTEXT.md',
     'CODE_RULES.md',
+    'CHROMEWEBSTORE.md',
     '.agentrules',
     '.cursorrules'
   ];

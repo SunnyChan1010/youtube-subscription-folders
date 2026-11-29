@@ -4,6 +4,29 @@
 
 ---
 
+## [1.4.1] - 2026-11-29
+
+### 🐛 關鍵修復與訂閱同步增強 (Fixed & Added)
+- **修復 InnerTube 訂閱清單解析歸零 (`extractChannelsFromBrowseData`)**：修正對標題命中黑名單之容器節點（如 `tabRenderer`「訂閱內容 / Subscriptions」）提前剪枝導致讀取 0 個頻道的致命問題，僅於錄入頻道節點時過濾系統按鈕，並新增新版 `lockupViewModel` / `channelViewModel` 與 `descriptionSnippet` 解析。
+- **完整多帳號／品牌帳戶（Brand Account）與 HTML 降級備援**：
+  - 全頁掃描 `<script>` 提取數字／字串 `SESSION_INDEX` 與 `DELEGATED_SESSION_ID`（`X-Goog-PageId`），優先取用活躍 YouTube 分頁，並組合簽發 `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH`。
+  - 新增 `extractChannelsFromHtml()`，當 InnerTube `FEchannels` 失敗或傳回 0 筆時自動降級抓取 `/feed/channels` HTML `ytInitialData` 與後續分頁，並輸出明確繁體中文診斷提示（`diagnosticHint`）。
+- **一鍵同步與首次自動同步體驗 (Options / Popup / Content)**：
+  - 於管理後台頂部（`#btn-sync-subscriptions`）、彈窗（`#btn-sync-subs`）及空狀態視圖補齊「🔄 同步 YouTube 訂閱」入口；首次開啟後台且本地頻道數為 0 時自動觸發同步並切入「未分類頻道」（不再誤報「全部已分組」）。
+  - 升級 `/feed/channels` 同步橫幅優先走 InnerTube 完整分頁（含 DOM 降級）；強化側邊欄被動抓取支援 `lh3.googleusercontent.com` 與最多 3 次重試。
+- **預設分組關鍵字與非破壞性寫入**：為 5 個預設分組加入常用中英文 `autoKeywords`（`DEFAULT_FOLDER_KEYWORDS`）與一次性升級補植 `seedDefaultFolderKeywordsIfEmpty()`；UI 同步透過 `enrichChannelsMetadata(..., { onlyUncategorized: true })` 僅新增與自動歸類未分類頻道，絕不覆蓋已手動整理的分組。
+
+### ⚡ 全層級效能最佳化 (Performance)
+- **資料與規則引擎 (`storage.js`)**：新增 `_compileKeywordRules()`、`_prepareChannelMatchTarget()` 與 `_matchesCompiledRules()` 預編譯規則與預正規化頻道文本（1,000 頻道 × 20 分組 × 10 關鍵字實測：`enrich` `47.26ms → 19.28ms`、`runAutoCategorization` `32.53ms → 17.60ms`）；合併雙重索引建構；以 `namesToPurgeMap` 分桶消除 `batchRemoveUnsubscribedChannels()` 之 $O(C \times M)$ 名稱掃描（`8.98ms → 5.20ms`）。
+- **InnerTube 解析層 (`youtube_api.js`)**：單遍歷同時擷取頻道與 `continuationToken`（500 頻道 × 20 次 `48.87ms → 31.77ms`）、移除節點級陣列分配、`resolvedChannelCache` 加入 4,000 筆 FIFO 上限、共用 `SHARED_TEXT_ENCODER` 並以 `Promise.all()` 並行計算三重 SAPISID 雜湊。
+- **YouTube 頁面注入層 (`content.js`)**：側邊欄收合分組懶渲染（`data-hydrated="0"`）+ 100ms 防抖 $O(1)$ 搜尋 + 容器事件委派 + 頭像 `loading="lazy"`；動態牆過濾集合快取與 `ytOrgIsLive` `dataset` 快取；背景分頁（`document.hidden`）停用 800ms 輪詢與 `visibilitychange` 補檢；合併連續 Storage 更新通知。
+- **管理後台與彈窗 (`options.js` / `options.css` / `popup.js`)**：`.channel-card` 啟用 `content-visibility: auto`；後台實作 120 筆漸進式分批渲染（`IntersectionObserver`）、`<select>` 選項延遲注水（`data-hydrated="0"`）、`channelsGridEl` 單一事件委派、$O(1)/O(\text{range})$ 勾選同步及消除同步後雙重重繪；Popup 搜尋反向索引延遲建構（`ensurePopupSearchIndex()`）。
+
+### 🧪 測試與品質守衛 (Tests & SAST)
+- 新增 `test/test_subscription_sync.js` 與 `test/test_perf_benchmarks.js` 並納入 `npm test`；強化 `scripts/audit_code_rules.js` CJK IME `Enter` 組字防誤觸與 `CHROMEWEBSTORE.md` 隱私邊界檢查。
+
+---
+
 ## [1.4.0] - 2026-11-12
 
 ### 🚀 新增功能 (Added)

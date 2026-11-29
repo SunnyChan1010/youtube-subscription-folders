@@ -14,6 +14,18 @@
   let cachedChannelByName = new Map();
   let cachedFolderIdsByToken = new Map();
   let cachedFolderOrderMap = new Map();
+  let cachedFolderById = new Map();
+  let dataRevision = 0;
+  let cachedFeedFilterSets = {
+    key: '',
+    isFiltering: false,
+    allowedIds: new Set(),
+    allowedHandles: new Set(),
+    allowedNames: new Set(),
+    mutedIds: new Set(),
+    mutedHandles: new Set(),
+    mutedNames: new Set()
+  };
   let cachedSettings = {
     hideWatched: false,
     hideShorts: false,
@@ -173,9 +185,11 @@
   }
 
   let hasHarvestedSidebarThisSession = false;
+  let sidebarHarvestAttempts = 0;
 
   async function harvestSidebarSubscriptions() {
-    if (hasHarvestedSidebarThisSession) return;
+    if (hasHarvestedSidebarThisSession || sidebarHarvestAttempts >= 3) return;
+    sidebarHarvestAttempts++;
     const entries = document.querySelectorAll('ytd-guide-section-renderer ytd-guide-entry-renderer');
     if (!entries || entries.length === 0) return;
 
@@ -188,7 +202,7 @@
 
       const img = el.querySelector('yt-img-shadow img, img')?.src || '';
       // Only harvest real channel entries that have a YouTube channel avatar (skipping system items like "你的頻道" or "音樂")
-      if (!img || (!img.includes('yt3.ggpht.com') && !img.includes('yt3.googleusercontent.com'))) return;
+      if (!img || (!img.includes('yt3.ggpht.com') && !img.includes('yt3.googleusercontent.com') && !img.includes('lh3.googleusercontent.com'))) return;
 
       let id = '';
       let handle = '';
@@ -216,7 +230,7 @@
     if (discovered.length > 0 && typeof YTFolderStorage !== 'undefined' && typeof YTFolderStorage.enrichChannelsMetadata === 'function') {
       hasHarvestedSidebarThisSession = true;
       try {
-        const res = await YTFolderStorage.enrichChannelsMetadata(discovered);
+        const res = await YTFolderStorage.enrichChannelsMetadata(discovered, { onlyUncategorized: true });
         if (res && res.updatedCount > 0) {
           cachedChannels = await YTFolderStorage.getChannels();
           rebuildInMemoryIndices();
@@ -246,6 +260,7 @@
     const nextChannelByName = new Map();
     const nextFolderIdsByToken = new Map();
     const nextFolderOrderMap = new Map();
+    const nextFolderById = new Map();
 
     for (const [k, ch] of Object.entries(cachedChannels || {})) {
       if (!ch || typeof ch !== 'object') continue;
@@ -285,6 +300,7 @@
     if (Array.isArray(cachedFolders)) {
       cachedFolders.forEach((folder, folderIdx) => {
         if (!folder || !folder.id) return;
+        nextFolderById.set(folder.id, folder);
         nextFolderOrderMap.set(folder.id, folderIdx);
         if (!Array.isArray(folder.channels)) return;
 
@@ -338,6 +354,8 @@
     cachedChannelByName = nextChannelByName;
     cachedFolderIdsByToken = nextFolderIdsByToken;
     cachedFolderOrderMap = nextFolderOrderMap;
+    cachedFolderById = nextFolderById;
+    dataRevision++;
   }
 
   async function loadData() {
@@ -432,58 +450,109 @@
   }
 
   let suppressNextStorageSidebarRebuild = false;
+  let sidebarSearchDebounceTimer = null;
+  let folderRowClickTimer = null;
+
+  function buildSidebarSublistHtml(folder) {
+    if (!folder) return '';
+    const parts = [];
+    if (folder.channels && folder.channels.length > 0) {
+      const defaultAvatar = DEFAULT_AVATAR;
+      const safeDefaultAvatar = escapeHtml(defaultAvatar);
+      for (let i = 0; i < folder.channels.length; i++) {
+        const chId = folder.channels[i];
+        const ch = cachedChannels[chId] ||
+                   cachedChannelByToken.get(String(chId).toLowerCase()) ||
+                   { id: chId, name: chId, handle: '', avatarUrl: '' };
+        const link = ch.handle ? `/${ch.handle}` : (ch.id ? `/channel/${ch.id}` : '#');
+        const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
+        const safeChTitle = escapeHtml(ch.name || ch.handle || '頻道');
+        const safeChTooltip = escapeHtml(ch.name || ch.handle || '');
+        parts.push(
+          '<li>',
+            `<a href="${sanitizeUrl(link)}" class="yt-org-channel-item" title="${safeChTooltip}">`,
+              `<img class="yt-org-channel-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${safeDefaultAvatar}" loading="lazy" decoding="async" alt="" />`,
+              `<span class="yt-org-channel-title">${safeChTitle}</span>`,
+            '</a>',
+          '</li>'
+        );
+      }
+    } else {
+      parts.push(
+        '<li class="yt-org-empty-folder-hint" title="點擊開啟管理後台指派頻道或匯入備份" style="padding: 6px 12px 6px 36px; font-size: 12px; opacity: 0.65; cursor: pointer;">(尚無頻道 · 點此管理)</li>'
+      );
+    }
+    return parts.join('');
+  }
+
+  function hydrateSidebarSublist(sublist, folder) {
+    if (!sublist || !folder) return;
+    if (sublist.dataset.hydrated !== '1') {
+      sublist.innerHTML = buildSidebarSublistHtml(folder);
+      sublist.dataset.hydrated = '1';
+    }
+  }
 
   function renderSidebarContent(container) {
+    if (sidebarSearchDebounceTimer) {
+      clearTimeout(sidebarSearchDebounceTimer);
+      sidebarSearchDebounceTimer = null;
+    }
+    if (folderRowClickTimer) {
+      clearTimeout(folderRowClickTimer);
+      folderRowClickTimer = null;
+    }
+
     const existingSearchInput = container.querySelector('#yt-org-sidebar-search-input');
     const prevSearchQuery = existingSearchInput ? existingSearchInput.value : '';
     const existingList = container.querySelector('.yt-org-folder-list');
     const prevListScrollTop = existingList ? existingList.scrollTop : 0;
     const prevContainerScrollTop = container.scrollTop || 0;
 
-    let html = `
-      <div class="yt-org-sidebar-header" title="點擊展開/收合分組">
-        <div class="yt-org-header-title">
-          <span>📁 分組訂閱</span>
-          <span class="yt-org-folder-badge">${cachedFolders.length} 組</span>
-        </div>
-        <div class="yt-org-header-actions">
-          <button class="yt-org-btn-icon" id="yt-org-btn-new-folder" title="新增分組">➕</button>
-          <button class="yt-org-btn-icon" id="yt-org-btn-open-options" title="開啟管理設定">⚙️</button>
-        </div>
-      </div>
-      <div class="yt-org-sidebar-new-folder-box" id="yt-org-sidebar-new-folder-box" style="display: none; padding: 6px 12px; gap: 6px; align-items: center;">
-        <input type="text" class="yt-org-sidebar-search-input" id="yt-org-sidebar-new-folder-input" placeholder="新分組名稱 (例如: 🎮 遊戲)..." maxlength="50" style="flex: 1;" />
-        <button class="yt-org-btn-icon" id="yt-org-sidebar-new-folder-submit" title="建立">✔️</button>
-      </div>
-      <div class="yt-org-sidebar-search-container">
-        <input type="text" class="yt-org-sidebar-search-input" id="yt-org-sidebar-search-input" placeholder="🔍 搜尋分組或頻道..." value="${escapeHtml(prevSearchQuery)}" />
-      </div>
-    `;
+    const parts = [
+      '<div class="yt-org-sidebar-header" title="點擊展開/收合分組">',
+        '<div class="yt-org-header-title">',
+          '<span>📁 分組訂閱</span>',
+          `<span class="yt-org-folder-badge">${cachedFolders.length} 組</span>`,
+        '</div>',
+        '<div class="yt-org-header-actions">',
+          '<button class="yt-org-btn-icon" id="yt-org-btn-new-folder" title="新增分組">➕</button>',
+          '<button class="yt-org-btn-icon" id="yt-org-btn-open-options" title="開啟管理設定">⚙️</button>',
+        '</div>',
+      '</div>',
+      '<div class="yt-org-sidebar-new-folder-box" id="yt-org-sidebar-new-folder-box" style="display: none; padding: 6px 12px; gap: 6px; align-items: center;">',
+        '<input type="text" class="yt-org-sidebar-search-input" id="yt-org-sidebar-new-folder-input" placeholder="新分組名稱 (例如: 🎮 遊戲)..." maxlength="50" style="flex: 1;" />',
+        '<button class="yt-org-btn-icon" id="yt-org-sidebar-new-folder-submit" title="建立">✔️</button>',
+      '</div>',
+      '<div class="yt-org-sidebar-search-container">',
+        `<input type="text" class="yt-org-sidebar-search-input" id="yt-org-sidebar-search-input" placeholder="🔍 搜尋分組或頻道..." value="${escapeHtml(prevSearchQuery)}" />`,
+      '</div>'
+    ];
 
     const totalCategorizedChannels = cachedFolders.reduce((sum, f) => sum + (f.channels ? f.channels.length : 0), 0);
     const showOnboardingCard = totalCategorizedChannels === 0 && (!cachedSettings || !cachedSettings.dismissedOnboarding);
     if (showOnboardingCard) {
-      html += `
-        <div class="yt-org-onboarding-card" id="yt-org-onboarding-card">
-          <div class="yt-org-onboarding-header">
-            <span>🚀 新手快速開始</span>
-            <button class="yt-org-onboarding-dismiss" id="yt-org-onboarding-dismiss" title="關閉提示">✕</button>
-          </div>
-          <div class="yt-org-onboarding-desc">
-            目前分組尚無頻道。可前往管理後台一鍵同步訂閱或匯入備份，或在頻道／影片頁點擊「➕ 分類」。
-          </div>
-          <button class="yt-org-onboarding-cta" id="yt-org-onboarding-open-options">🔄 同步並整理訂閱頻道</button>
-        </div>
-      `;
+      parts.push(
+        '<div class="yt-org-onboarding-card" id="yt-org-onboarding-card">',
+          '<div class="yt-org-onboarding-header">',
+            '<span>🚀 新手快速開始</span>',
+            '<button class="yt-org-onboarding-dismiss" id="yt-org-onboarding-dismiss" title="關閉提示">✕</button>',
+          '</div>',
+          '<div class="yt-org-onboarding-desc">',
+            '目前分組尚無頻道。可前往管理後台一鍵同步訂閱或匯入備份，或在頻道／影片頁點擊「➕ 分類」。',
+          '</div>',
+          '<button class="yt-org-onboarding-cta" id="yt-org-onboarding-open-options">🔄 同步並整理訂閱頻道</button>',
+        '</div>'
+      );
     }
 
-    html += `
-      <ul class="yt-org-folder-list">
-    `;
+    parts.push('<ul class="yt-org-folder-list">');
 
-    cachedFolders.forEach(folder => {
+    const isSubFeed = window.location.pathname.startsWith('/feed/subscriptions');
+    for (let i = 0; i < cachedFolders.length; i++) {
+      const folder = cachedFolders[i];
       const channelCount = folder.channels ? folder.channels.length : 0;
-      const isFilterActive = window.location.pathname.startsWith('/feed/subscriptions') && (
+      const isFilterActive = isSubFeed && (
         selectedFilterFolderIds.has(folder.id) ||
         (selectedFilterFolderIds.size === 0 && activeFilterFolderId === folder.id)
       );
@@ -491,51 +560,35 @@
       const display = getFolderDisplay(folder);
       const safeDesc = escapeHtml(folder.description || display.name);
       const safeFolderName = escapeHtml(display.name);
+      const safeFolderId = escapeHtml(folder.id);
 
-      html += `
-        <li class="yt-org-folder-item" data-folder-id="${escapeHtml(folder.id)}">
-          <div class="yt-org-folder-row ${isFilterActive ? 'yt-org-active' : ''}" title="${safeDesc}（雙擊開啟訂閱內容並過濾此分組）">
-            <span class="yt-org-folder-icon">${escapeHtml(display.icon)}</span>
-            <span class="yt-org-folder-name">${safeFolderName}</span>
-            <span class="yt-org-folder-badge">${channelCount}</span>
-            <span class="yt-org-folder-chevron ${isExpanded ? 'expanded' : ''}">▶</span>
-          </div>
-          <ul class="yt-org-channels-sublist ${isExpanded ? 'expanded' : ''}" id="yt-org-sublist-${escapeHtml(folder.id)}">
-      `;
+      parts.push(
+        `<li class="yt-org-folder-item" data-folder-id="${safeFolderId}">`,
+          `<div class="yt-org-folder-row ${isFilterActive ? 'yt-org-active' : ''}" title="${safeDesc}（雙擊開啟訂閱內容並過濾此分組）">`,
+            `<span class="yt-org-folder-icon">${escapeHtml(display.icon)}</span>`,
+            `<span class="yt-org-folder-name">${safeFolderName}</span>`,
+            `<span class="yt-org-folder-badge">${channelCount}</span>`,
+            `<span class="yt-org-folder-chevron ${isExpanded ? 'expanded' : ''}">▶</span>`,
+          '</div>'
+      );
 
-      if (folder.channels && folder.channels.length > 0) {
-        folder.channels.forEach(chId => {
-          const ch = cachedChannels[chId] ||
-                     cachedChannelByToken.get(String(chId).toLowerCase()) ||
-                     { id: chId, name: chId, handle: '', avatarUrl: '' };
-          const link = ch.handle ? `/${ch.handle}` : (ch.id ? `/channel/${ch.id}` : '#');
-          const defaultAvatar = DEFAULT_AVATAR;
-          const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
-          const safeChTitle = escapeHtml(ch.name || ch.handle || '頻道');
-          const safeChTooltip = escapeHtml(ch.name || ch.handle || '');
-          html += `
-            <li>
-              <a href="${sanitizeUrl(link)}" class="yt-org-channel-item" title="${safeChTooltip}">
-                <img class="yt-org-channel-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" alt="" />
-                <span class="yt-org-channel-title">${safeChTitle}</span>
-              </a>
-            </li>
-          `;
-        });
+      if (isExpanded) {
+        parts.push(
+          `<ul class="yt-org-channels-sublist expanded" id="yt-org-sublist-${safeFolderId}" data-folder-id="${safeFolderId}" data-hydrated="1">`,
+            buildSidebarSublistHtml(folder),
+          '</ul>'
+        );
       } else {
-        html += `
-          <li class="yt-org-empty-folder-hint" title="點擊開啟管理後台指派頻道或匯入備份" style="padding: 6px 12px 6px 36px; font-size: 12px; opacity: 0.65; cursor: pointer;">(尚無頻道 · 點此管理)</li>
-        `;
+        parts.push(
+          `<ul class="yt-org-channels-sublist" id="yt-org-sublist-${safeFolderId}" data-folder-id="${safeFolderId}" data-hydrated="0"></ul>`
+        );
       }
 
-      html += `
-          </ul>
-        </li>
-      `;
-    });
+      parts.push('</li>');
+    }
 
-    html += `</ul>`;
-    container.innerHTML = html;
+    parts.push('</ul>');
+    container.innerHTML = parts.join('');
 
     const newList = container.querySelector('.yt-org-folder-list');
     if (newList && prevListScrollTop > 0) {
@@ -544,13 +597,6 @@
     if (prevContainerScrollTop > 0) {
       container.scrollTop = prevContainerScrollTop;
     }
-
-    container.querySelectorAll('.yt-org-empty-folder-hint').forEach(hintEl => {
-      hintEl.onclick = (e) => {
-        e.stopPropagation();
-        chrome.runtime.sendMessage({ action: 'OPEN_OPTIONS' });
-      };
-    });
 
     const onboardingOpenBtn = container.querySelector('#yt-org-onboarding-open-options');
     if (onboardingOpenBtn) {
@@ -571,46 +617,60 @@
       };
     }
 
-    const searchInput = container.querySelector('#yt-org-sidebar-search-input');
-    if (searchInput) {
-      searchInput.onkeydown = (e) => e.stopPropagation();
-      searchInput.oninput = (e) => {
-        const query = (e.target.value || '').trim().toLowerCase();
-        const folderItems = container.querySelectorAll('.yt-org-folder-item');
-        folderItems.forEach(item => {
-          const folderId = item.dataset.folderId;
-          const folder = cachedFolders.find(f => f.id === folderId);
-          if (!folder) return;
+    function applySidebarSearch(rawQuery) {
+      const query = (rawQuery || '').trim().toLowerCase();
+      const folderItems = container.querySelectorAll('.yt-org-folder-item');
+      folderItems.forEach(item => {
+        const folderId = item.dataset.folderId;
+        const folder = cachedFolderById.get(folderId);
+        if (!folder) return;
 
-          const folderNameMatch = (folder.name || '').toLowerCase().includes(query) ||
-                                  (folder.icon || '').toLowerCase().includes(query) ||
-                                  (folder.description || '').toLowerCase().includes(query);
+        const folderNameMatch = (folder.name || '').toLowerCase().includes(query) ||
+                                (folder.icon || '').toLowerCase().includes(query) ||
+                                (folder.description || '').toLowerCase().includes(query);
 
-          const sublist = item.querySelector('.yt-org-channels-sublist');
-          const chevron = item.querySelector('.yt-org-folder-chevron');
-          const channelLis = sublist ? sublist.querySelectorAll('li') : [];
-          let hasMatchingChannel = false;
+        const sublist = item.querySelector('.yt-org-channels-sublist');
+        const chevron = item.querySelector('.yt-org-folder-chevron');
 
-          channelLis.forEach(li => {
-            const chTitle = li.querySelector('.yt-org-channel-title')?.textContent?.toLowerCase() || '';
-            const isMatch = chTitle.includes(query);
-            if (isMatch) {
+        let hasMatchingChannel = false;
+        if (query && Array.isArray(folder.channels) && folder.channels.length > 0) {
+          for (let i = 0; i < folder.channels.length; i++) {
+            const chId = folder.channels[i];
+            const ch = cachedChannels[chId] ||
+                       cachedChannelByToken.get(String(chId).toLowerCase()) ||
+                       { id: chId, name: chId, handle: '', avatarUrl: '' };
+            const chTitleLower = (ch.name || ch.handle || '頻道').toLowerCase();
+            if (chTitleLower.includes(query)) {
               hasMatchingChannel = true;
-              li.style.display = '';
-            } else {
-              li.style.display = query ? 'none' : '';
+              break;
             }
-          });
+          }
+        }
 
-          if (!query) {
-            item.style.display = '';
-            channelLis.forEach(li => li.style.display = '');
-            const wasExpanded = Boolean(cachedSettings.expandedFolders && cachedSettings.expandedFolders[folder.id]);
-            if (sublist && !sublist.classList.contains('user-expanded') && !wasExpanded) {
-              sublist.classList.remove('expanded');
-              chevron?.classList.remove('expanded');
-            }
-          } else if (folderNameMatch || hasMatchingChannel) {
+        if (hasMatchingChannel && sublist && sublist.dataset.hydrated !== '1') {
+          hydrateSidebarSublist(sublist, folder);
+        }
+
+        const channelLis = (sublist && sublist.dataset.hydrated === '1')
+          ? sublist.querySelectorAll('li')
+          : [];
+
+        if (!query) {
+          item.style.display = '';
+          channelLis.forEach(li => { li.style.display = ''; });
+          const wasExpanded = Boolean(cachedSettings.expandedFolders && cachedSettings.expandedFolders[folder.id]);
+          if (sublist && !sublist.classList.contains('user-expanded') && !wasExpanded) {
+            sublist.classList.remove('expanded');
+            chevron?.classList.remove('expanded');
+          }
+        } else {
+          if (channelLis.length > 0) {
+            channelLis.forEach(li => {
+              const chTitle = li.querySelector('.yt-org-channel-title')?.textContent?.toLowerCase() || '';
+              li.style.display = chTitle.includes(query) ? '' : 'none';
+            });
+          }
+          if (folderNameMatch || hasMatchingChannel) {
             item.style.display = '';
             if (hasMatchingChannel && sublist) {
               sublist.classList.add('expanded');
@@ -619,11 +679,24 @@
           } else {
             item.style.display = 'none';
           }
-        });
+        }
+      });
+    }
+
+    const searchInput = container.querySelector('#yt-org-sidebar-search-input');
+    if (searchInput) {
+      searchInput.onkeydown = (e) => e.stopPropagation();
+      searchInput.oninput = (e) => {
+        const val = e.target.value;
+        if (sidebarSearchDebounceTimer) clearTimeout(sidebarSearchDebounceTimer);
+        sidebarSearchDebounceTimer = setTimeout(() => {
+          sidebarSearchDebounceTimer = null;
+          applySidebarSearch(val);
+        }, 100);
       };
 
       if (prevSearchQuery) {
-        searchInput.dispatchEvent(new Event('input'));
+        applySidebarSearch(prevSearchQuery);
       }
     }
 
@@ -658,6 +731,7 @@
         e.stopPropagation();
         if (e.key === 'Enter') {
           e.preventDefault();
+          if (e.isComposing || e.keyCode === 229) return;
           submitInlineNewFolder();
         } else if (e.key === 'Escape') {
           newFolderBox.style.display = 'none';
@@ -679,48 +753,68 @@
       };
     }
 
-    container.querySelectorAll('.yt-org-folder-row').forEach(row => {
-      const folderItem = row.closest('.yt-org-folder-item');
-      const folderId = folderItem?.dataset.folderId;
+    async function toggleExpandState(folderItem, row, folderId) {
       const sublist = folderItem?.querySelector('.yt-org-channels-sublist');
-      const chevron = row.querySelector('.yt-org-folder-chevron');
-      let singleClickTimer = null;
-
-      async function toggleExpandState() {
-        if (sublist && chevron) {
-          const isExp = sublist.classList.toggle('expanded');
-          chevron.classList.toggle('expanded', isExp);
-          sublist.classList.toggle('user-expanded', isExp);
-          if (!cachedSettings.expandedFolders) cachedSettings.expandedFolders = {};
-          cachedSettings.expandedFolders[folderId] = isExp;
-          suppressNextStorageSidebarRebuild = true;
-          await YTFolderStorage.updateSettings({ expandedFolders: cachedSettings.expandedFolders });
+      const chevron = row?.querySelector('.yt-org-folder-chevron');
+      if (sublist && chevron) {
+        const willExpand = !sublist.classList.contains('expanded');
+        if (willExpand) {
+          hydrateSidebarSublist(sublist, cachedFolderById.get(folderId));
         }
+        const isExp = sublist.classList.toggle('expanded');
+        chevron.classList.toggle('expanded', isExp);
+        sublist.classList.toggle('user-expanded', isExp);
+        if (!cachedSettings.expandedFolders) cachedSettings.expandedFolders = {};
+        cachedSettings.expandedFolders[folderId] = isExp;
+        suppressNextStorageSidebarRebuild = true;
+        await YTFolderStorage.updateSettings({ expandedFolders: cachedSettings.expandedFolders });
       }
+    }
 
-      row.onclick = (e) => {
-        if (e.target.closest('.yt-org-folder-chevron')) {
+    if (newList) {
+      newList.addEventListener('click', (e) => {
+        const hintEl = e.target.closest('.yt-org-empty-folder-hint');
+        if (hintEl && newList.contains(hintEl)) {
           e.stopPropagation();
-          if (singleClickTimer) {
-            clearTimeout(singleClickTimer);
-            singleClickTimer = null;
-          }
-          toggleExpandState();
+          chrome.runtime.sendMessage({ action: 'OPEN_OPTIONS' });
           return;
         }
-        if (singleClickTimer) clearTimeout(singleClickTimer);
-        singleClickTimer = setTimeout(() => {
-          singleClickTimer = null;
-          toggleExpandState();
-        }, 180);
-      };
 
-      row.ondblclick = (e) => {
+        const row = e.target.closest('.yt-org-folder-row');
+        if (!row || !newList.contains(row)) return;
+        const folderItem = row.closest('.yt-org-folder-item');
+        const folderId = folderItem?.dataset.folderId;
+        if (!folderId) return;
+
+        if (e.target.closest('.yt-org-folder-chevron')) {
+          e.stopPropagation();
+          if (folderRowClickTimer) {
+            clearTimeout(folderRowClickTimer);
+            folderRowClickTimer = null;
+          }
+          toggleExpandState(folderItem, row, folderId);
+          return;
+        }
+
+        if (folderRowClickTimer) clearTimeout(folderRowClickTimer);
+        folderRowClickTimer = setTimeout(() => {
+          folderRowClickTimer = null;
+          toggleExpandState(folderItem, row, folderId);
+        }, 180);
+      });
+
+      newList.addEventListener('dblclick', (e) => {
+        const row = e.target.closest('.yt-org-folder-row');
+        if (!row || !newList.contains(row)) return;
+        const folderItem = row.closest('.yt-org-folder-item');
+        const folderId = folderItem?.dataset.folderId;
+        if (!folderId) return;
+
         e.preventDefault();
         e.stopPropagation();
-        if (singleClickTimer) {
-          clearTimeout(singleClickTimer);
-          singleClickTimer = null;
+        if (folderRowClickTimer) {
+          clearTimeout(folderRowClickTimer);
+          folderRowClickTimer = null;
         }
         selectedFilterFolderIds.clear();
         selectedFilterFolderIds.add(folderId);
@@ -736,8 +830,8 @@
           updateFeedFilterChipsUI();
           applyFeedFilters();
         }
-      };
-    });
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1167,70 +1261,99 @@
           YT_DOM_SELECTORS.videoCards.join(', ')
         );
 
-        let allowedIds = new Set();
-        let allowedHandles = new Set();
-        let allowedNames = new Set();
+        const selKey = Array.from(selectedFilterFolderIds).sort().join(',');
+        const muteKey = Array.from(mutedFilterFolderIds).sort().join(',');
+        const filterSetKey = `${dataRevision}|${activeFilterFolderId}|${selKey}|${muteKey}`;
 
-        const activeFolders = [];
-        if (selectedFilterFolderIds.size > 0) {
-          cachedFolders.forEach(f => {
-            if (selectedFilterFolderIds.has(f.id)) activeFolders.push(f);
-          });
-        } else if (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
-          const folder = cachedFolders.find(f => f.id === activeFilterFolderId);
-          if (folder) activeFolders.push(folder);
+        if (cachedFeedFilterSets.key !== filterSetKey) {
+          const allowedIds = new Set();
+          const allowedHandles = new Set();
+          const allowedNames = new Set();
+
+          const activeFolders = [];
+          if (selectedFilterFolderIds.size > 0) {
+            selectedFilterFolderIds.forEach(fid => {
+              const folder = cachedFolderById.get(fid);
+              if (folder) activeFolders.push(folder);
+            });
+          } else if (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
+            const folder = cachedFolderById.get(activeFilterFolderId);
+            if (folder) activeFolders.push(folder);
+          }
+
+          const isFiltering = activeFolders.length > 0;
+          if (isFiltering) {
+            activeFolders.forEach(folder => {
+              if (Array.isArray(folder.channels)) {
+                folder.channels.forEach(chId => {
+                  const rawLower = String(chId).toLowerCase();
+                  allowedIds.add(rawLower);
+                  if (rawLower.startsWith('@')) {
+                    allowedHandles.add(rawLower.slice(1));
+                  }
+                  const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
+                  if (ch) {
+                    if (ch.id) {
+                      allowedIds.add(String(ch.id).toLowerCase());
+                    }
+                    if (ch.handle) {
+                      allowedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
+                    }
+                    if (ch.name) {
+                      allowedNames.add(ch.name.toLowerCase().trim());
+                    }
+                  }
+                });
+              }
+            });
+          }
+
+          // Gather Focus Mute sets
+          const mutedIds = new Set();
+          const mutedHandles = new Set();
+          const mutedNames = new Set();
+          if (mutedFilterFolderIds.size > 0) {
+            mutedFilterFolderIds.forEach(fid => {
+              const f = cachedFolderById.get(fid);
+              if (f && Array.isArray(f.channels)) {
+                f.channels.forEach(chId => {
+                  const rawLower = String(chId).toLowerCase();
+                  mutedIds.add(rawLower);
+                  if (rawLower.startsWith('@')) {
+                    mutedHandles.add(rawLower.slice(1));
+                  }
+                  const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
+                  if (ch) {
+                    if (ch.id) mutedIds.add(String(ch.id).toLowerCase());
+                    if (ch.handle) mutedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
+                    if (ch.name) mutedNames.add(ch.name.toLowerCase().trim());
+                  }
+                });
+              }
+            });
+          }
+
+          cachedFeedFilterSets = {
+            key: filterSetKey,
+            isFiltering,
+            allowedIds,
+            allowedHandles,
+            allowedNames,
+            mutedIds,
+            mutedHandles,
+            mutedNames
+          };
         }
 
-        const isFiltering = activeFolders.length > 0;
-        if (isFiltering) {
-          activeFolders.forEach(folder => {
-            if (Array.isArray(folder.channels)) {
-              folder.channels.forEach(chId => {
-                const rawLower = String(chId).toLowerCase();
-                allowedIds.add(rawLower);
-                if (rawLower.startsWith('@')) {
-                  allowedHandles.add(rawLower.slice(1));
-                }
-                const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
-                if (ch) {
-                  if (ch.id) {
-                    allowedIds.add(String(ch.id).toLowerCase());
-                  }
-                  if (ch.handle) {
-                    allowedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
-                  }
-                  if (ch.name) {
-                    allowedNames.add(ch.name.toLowerCase().trim());
-                  }
-                }
-              });
-            }
-          });
-        }
-
-        // Gather Focus Mute sets
-        let mutedIds = new Set();
-        let mutedHandles = new Set();
-        let mutedNames = new Set();
-        if (mutedFilterFolderIds.size > 0) {
-          cachedFolders.forEach(f => {
-            if (mutedFilterFolderIds.has(f.id) && Array.isArray(f.channels)) {
-              f.channels.forEach(chId => {
-                const rawLower = String(chId).toLowerCase();
-                mutedIds.add(rawLower);
-                if (rawLower.startsWith('@')) {
-                  mutedHandles.add(rawLower.slice(1));
-                }
-                const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
-                if (ch) {
-                  if (ch.id) mutedIds.add(String(ch.id).toLowerCase());
-                  if (ch.handle) mutedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
-                  if (ch.name) mutedNames.add(ch.name.toLowerCase().trim());
-                }
-              });
-            }
-          });
-        }
+        const {
+          isFiltering,
+          allowedIds,
+          allowedHandles,
+          allowedNames,
+          mutedIds,
+          mutedHandles,
+          mutedNames
+        } = cachedFeedFilterSets;
 
         const hideWatched = Boolean(cachedSettings.hideWatched);
         const hideShorts = Boolean(cachedSettings.hideShorts);
@@ -1287,6 +1410,7 @@
             delete card.dataset.ytOrgAuthorNames;
             delete card.dataset.ytOrgAuthorRaw;
             delete card.dataset.ytOrgIsShort;
+            delete card.dataset.ytOrgIsLive;
           }
 
           // 1. Hide Watched Check
@@ -1329,15 +1453,27 @@
 
           // 3. Only Live Check
           if (onlyLive) {
-            const isLiveCard = Boolean(
-              card.querySelector(
-                '.badge-style-type-live-now, [badge-style="BADGE_STYLE_TYPE_LIVE_NOW"], [aria-label*="LIVE"], [aria-label*="直播"]'
-              ) ||
-              Array.from(card.querySelectorAll('.badge, ytd-badge-supported-renderer, .yt-badge, yt-thumbnail-badge-view-model')).some(b => {
-                const t = (b.textContent || '').trim().toUpperCase();
-                return t.includes('LIVE') || t.includes('直播');
-              })
-            );
+            let isLiveCard = false;
+            if (card.dataset && currentHref && card.dataset.ytOrgHref === currentHref && card.dataset.ytOrgIsLive !== undefined) {
+              isLiveCard = card.dataset.ytOrgIsLive === '1';
+            } else {
+              if (card.querySelector('.badge-style-type-live-now, [badge-style="BADGE_STYLE_TYPE_LIVE_NOW"], [aria-label*="LIVE"], [aria-label*="直播"]')) {
+                isLiveCard = true;
+              } else {
+                const liveBadges = card.querySelectorAll('.badge, ytd-badge-supported-renderer, .yt-badge, yt-thumbnail-badge-view-model');
+                for (let i = 0; i < liveBadges.length; i++) {
+                  const t = (liveBadges[i].textContent || '').trim().toUpperCase();
+                  if (t.includes('LIVE') || t.includes('直播')) {
+                    isLiveCard = true;
+                    break;
+                  }
+                }
+              }
+              if (card.dataset && currentHref) {
+                card.dataset.ytOrgHref = currentHref;
+                card.dataset.ytOrgIsLive = isLiveCard ? '1' : '0';
+              }
+            }
             if (!isLiveCard) {
               card.classList.add('yt-org-hidden-nonlive');
             } else {
@@ -1429,7 +1565,7 @@
                            card.classList.contains('yt-org-hidden-shorts') ||
                            card.classList.contains('yt-org-hidden-nonlive') ||
                            card.classList.contains('yt-org-hidden-live');
-          if (!isHidden && !isHiddenDuration && !isHiddenSearch && !card.closest('.yt-org-hidden')) {
+          if (!isHidden && !isHiddenDuration && !isHiddenSearch) {
             visibleCardsCount++;
           }
         });
@@ -1721,7 +1857,11 @@
     if (quickInput) {
       quickInput.onkeydown = (e) => {
         e.stopPropagation();
-        if (e.key === 'Enter') handleQuickAddFolder();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (e.isComposing || e.keyCode === 229) return;
+          handleQuickAddFolder();
+        }
       };
     }
 
@@ -2130,49 +2270,79 @@
 
     browse.prepend(banner);
 
-    banner.querySelector('#yt-org-btn-sync-action').onclick = async () => {
-      const channelNodes = document.querySelectorAll('ytd-channel-renderer');
-      if (channelNodes.length === 0) {
-        showToast('頁面上尚未加載頻道，請向下滾動後再試！');
-        return;
-      }
+    banner.querySelector('#yt-org-btn-sync-action').addEventListener('click', async () => {
+      const syncBtn = banner.querySelector('#yt-org-btn-sync-action');
+      if (!syncBtn || syncBtn.disabled) return;
+      const originalHtml = syncBtn.innerHTML;
+      syncBtn.disabled = true;
+      syncBtn.innerHTML = '<span>⏳ 同步中...</span>';
 
-      const discovered = [];
-      channelNodes.forEach(node => {
-        const link = node.querySelector('a#main-link, a[href*="/@"], a[href*="/channel/"]');
-        if (!link) return;
-        const href = link.getAttribute('href') || '';
-        let id = '';
-        let handle = '';
-        const hMatch = href.match(/\/@([^\/\?]+)/);
-        if (hMatch) handle = `@${hMatch[1]}`;
-        const idMatch = href.match(/\/channel\/([^\/\?]+)/);
-        if (idMatch) id = idMatch[1];
-
-        const title = node.querySelector('#channel-title #text, #channel-title')?.textContent?.trim() || '';
-        const img = node.querySelector('#avatar img, img')?.src || '';
-
-        if (id || handle) {
-          const finalNodeName = title || handle || id;
-          if (typeof isSystemActionTitle === 'function' && (isSystemActionTitle(finalNodeName) || isSystemActionTitle(handle) || isSystemActionTitle(id))) {
-            return;
-          }
-          discovered.push({
-            id: id || handle,
-            name: finalNodeName,
-            handle,
-            avatarUrl: img,
-            isSubscribed: true
-          });
+      try {
+        if (typeof YTFolderStorage !== 'undefined') {
+          await YTFolderStorage.seedDefaultFolderKeywordsIfEmpty?.();
         }
-      });
 
-      if (discovered.length > 0) {
-        const res = await YTFolderStorage.batchAddChannels(discovered);
-        showToast(`已成功同步 ${discovered.length} 個頻道！(新發現: ${res.newCount} 個)`);
-        await loadData();
+        let subsData = null;
+        if (typeof YTSubscriptionService !== 'undefined' && typeof YTSubscriptionService.fetchSubscribedChannels === 'function') {
+          subsData = await YTSubscriptionService.fetchSubscribedChannels(true);
+        }
+
+        let discovered = Array.isArray(subsData?.channelsList) && subsData.channelsList.length > 0
+          ? subsData.channelsList
+          : [];
+
+        if (discovered.length === 0) {
+          const channelNodes = document.querySelectorAll('ytd-channel-renderer, yt-lockup-view-model');
+          const domDiscovered = [];
+          channelNodes.forEach(node => {
+            const link = node.querySelector('a#main-link, a[href*="/@"], a[href*="/channel/"]');
+            if (!link) return;
+            const href = link.getAttribute('href') || '';
+            let id = '';
+            let handle = '';
+            const hMatch = href.match(/\/@([^\/\?]+)/);
+            if (hMatch) handle = `@${hMatch[1]}`;
+            const idMatch = href.match(/\/channel\/([^\/\?]+)/);
+            if (idMatch) id = idMatch[1];
+
+            const title = node.querySelector('#channel-title #text, #channel-title, yt-lockup-metadata-view-model h3, h3, #title')?.textContent?.trim() || link.getAttribute('title') || '';
+            const img = node.querySelector('#avatar img, yt-avatar-shape img, img')?.src || '';
+
+            if (id || handle) {
+              const finalNodeName = title || handle || id;
+              if (typeof isSystemActionTitle === 'function' && (isSystemActionTitle(finalNodeName) || isSystemActionTitle(handle) || isSystemActionTitle(id))) {
+                return;
+              }
+              domDiscovered.push({
+                id: id || handle,
+                name: finalNodeName,
+                handle,
+                avatarUrl: img,
+                isSubscribed: true
+              });
+            }
+          });
+          discovered = domDiscovered;
+        }
+
+        if (discovered.length > 0) {
+          const res = await YTFolderStorage.enrichChannelsMetadata(discovered, { onlyUncategorized: true });
+          await loadData();
+          injectSidebarSection();
+          const newCount = res?.newChannelsCount ?? 0;
+          const autoCatCount = res?.autoCategorizedCount ?? 0;
+          const partialNote = subsData?.isComplete === false ? '（部分分頁未完整，建議稍後再試）' : '';
+          showToast(`已成功同步 ${discovered.length} 個訂閱頻道！(新增 ${newCount} 個，自動歸類 ${autoCatCount} 個)${partialNote}`);
+        } else {
+          showToast(subsData?.diagnosticHint || '未能偵測到訂閱頻道，請確認已登入 YouTube 或向下滾動後再試！');
+        }
+      } catch (err) {
+        showToast(`同步訂閱失敗：${err?.message || '未知錯誤'}`);
+      } finally {
+        syncBtn.disabled = false;
+        syncBtn.innerHTML = originalHtml;
       }
-    };
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2359,6 +2529,9 @@
 
   let storageReloadDebounceTimer = null;
   let pendingGranularSettingsSync = false;
+  let isSyncingFromStorage = false;
+  let pendingStorageResync = false;
+  let suppressEchoUntil = 0;
 
   function isNewFolderInputFocusedOrVisible() {
     const newFolderInput = document.getElementById('yt-org-sidebar-new-folder-input');
@@ -2387,17 +2560,13 @@
     });
   }
 
-  async function syncFromStorageChange() {
-    if (suppressNextStorageSidebarRebuild) {
-      suppressNextStorageSidebarRebuild = false;
+  async function runStorageSyncRefresh() {
+    if (isSyncingFromStorage) {
+      pendingStorageResync = true;
       return;
     }
-    if (pendingGranularSettingsSync && isNewFolderInputFocusedOrVisible()) {
-      return;
-    }
-    if (storageReloadDebounceTimer) clearTimeout(storageReloadDebounceTimer);
-    storageReloadDebounceTimer = setTimeout(async () => {
-      storageReloadDebounceTimer = null;
+    isSyncingFromStorage = true;
+    try {
       await loadData();
       injectSidebarSection();
       if (window.location.pathname.startsWith('/feed/subscriptions')) {
@@ -2409,19 +2578,57 @@
         const channelInfo = isChannelPage ? extractCurrentChannelInfo() : extractWatchPageChannelInfo();
         if (channelInfo) updateTaggerButtonAppearance(existingBtn, channelInfo);
       }
+    } finally {
+      isSyncingFromStorage = false;
+      if (pendingStorageResync) {
+        pendingStorageResync = false;
+        syncFromStorageChange({ force: true });
+      }
+    }
+  }
+
+  async function syncFromStorageChange(options) {
+    const force = Boolean(options && options.force);
+    if (force) {
+      suppressEchoUntil = 0;
+    }
+    if (suppressNextStorageSidebarRebuild) {
+      suppressNextStorageSidebarRebuild = false;
+      suppressEchoUntil = Date.now() + 200;
+      return;
+    }
+    if (!force && suppressEchoUntil > Date.now()) {
+      return;
+    }
+    if (pendingGranularSettingsSync && isNewFolderInputFocusedOrVisible()) {
+      return;
+    }
+    if (isSyncingFromStorage) {
+      pendingStorageResync = true;
+      return;
+    }
+    if (storageReloadDebounceTimer) clearTimeout(storageReloadDebounceTimer);
+    storageReloadDebounceTimer = setTimeout(() => {
+      storageReloadDebounceTimer = null;
+      runStorageSyncRefresh();
     }, 120);
   }
 
-  window.addEventListener('yt-folders-storage-updated', syncFromStorageChange);
+  window.addEventListener('yt-folders-storage-updated', () => syncFromStorageChange());
 
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === 'local' && (changes.yt_folders || changes.yt_channels || changes.yt_settings)) {
-        const onlySettingsChanged = Boolean(changes.yt_settings && !changes.yt_folders && !changes.yt_channels);
+        const hasFolderOrChannelChanges = Boolean(changes.yt_folders || changes.yt_channels);
+        const onlySettingsChanged = Boolean(changes.yt_settings && !hasFolderOrChannelChanges);
         const sameShowInSidebar = changes.yt_settings?.newValue?.showInSidebar === changes.yt_settings?.oldValue?.showInSidebar;
         if (onlySettingsChanged && sameShowInSidebar && isNewFolderInputFocusedOrVisible()) {
           if (suppressNextStorageSidebarRebuild) {
             suppressNextStorageSidebarRebuild = false;
+            suppressEchoUntil = Date.now() + 200;
+            return;
+          }
+          if (suppressEchoUntil > Date.now()) {
             return;
           }
           pendingGranularSettingsSync = true;
@@ -2438,7 +2645,7 @@
           return;
         }
         pendingGranularSettingsSync = false;
-        syncFromStorageChange();
+        syncFromStorageChange({ force: hasFolderOrChannelChanges });
       }
     });
   }
@@ -2475,22 +2682,34 @@
       let clientVersion = '';
       let visitorData = '';
       let sessionIndex = '0';
+      let hasSessionIndex = false;
       let delegatedSessionId = '';
       const scripts = document.querySelectorAll('script');
       for (const s of scripts) {
         const txt = s.textContent || '';
-        if (txt.includes('INNERTUBE_API_KEY')) {
-          const kMatch = txt.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+        if (!txt) continue;
+        if (!apiKey && txt.includes('INNERTUBE_API_KEY')) {
+          const kMatch = txt.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
           if (kMatch) apiKey = kMatch[1];
-          const vMatch = txt.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/) || txt.match(/"clientVersion":"([^"]+)"/);
+        }
+        if (!clientVersion && (txt.includes('INNERTUBE_CLIENT_VERSION') || txt.includes('clientVersion'))) {
+          const vMatch = txt.match(/"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/) || txt.match(/"clientVersion"\s*:\s*"([^"]+)"/);
           if (vMatch) clientVersion = vMatch[1];
-          const visMatch = txt.match(/"VISITOR_DATA":"([^"]+)"/);
+        }
+        if (!visitorData && txt.includes('VISITOR_DATA')) {
+          const visMatch = txt.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/);
           if (visMatch) visitorData = visMatch[1];
-          const idxMatch = txt.match(/"SESSION_INDEX":"(\d+)"/);
-          if (idxMatch) sessionIndex = idxMatch[1];
-          const pageIdMatch = txt.match(/"DELEGATED_SESSION_ID":"([^"]+)"/);
+        }
+        if (!hasSessionIndex && txt.includes('SESSION_INDEX')) {
+          const idxMatch = txt.match(/"SESSION_INDEX"\s*:\s*"?(\d+)"?/);
+          if (idxMatch) {
+            sessionIndex = idxMatch[1];
+            hasSessionIndex = true;
+          }
+        }
+        if (!delegatedSessionId && txt.includes('DELEGATED_SESSION_ID')) {
+          const pageIdMatch = txt.match(/"DELEGATED_SESSION_ID"\s*:\s*"([^"]+)"/);
           if (pageIdMatch) delegatedSessionId = pageIdMatch[1];
-          break;
         }
       }
       sendResponse({ apiKey, clientVersion, visitorData, sessionIndex, delegatedSessionId });
@@ -2533,10 +2752,19 @@
             totalExpected: res.totalExpected || 0,
             isLoggedIn: res.isLoggedIn,
             isComplete: res.isComplete !== false,
-            fetchError: res.fetchError || null
+            fetchError: res.fetchError || null,
+            source: res.source || 'innertube',
+            diagnosticHint: res.diagnosticHint || null
           });
         } catch (err) {
-          sendResponse({ success: false, error: err.message, isComplete: false, fetchError: err.message });
+          sendResponse({
+            success: false,
+            error: err.message,
+            isComplete: false,
+            fetchError: err.message,
+            source: 'innertube',
+            diagnosticHint: null
+          });
         }
       })();
       return true;
@@ -2550,10 +2778,12 @@
     onPageUpdate();
   }
 
-  // Active Polling Fallback (every 800ms)
-  setInterval(() => {
+  function runPeriodicDomCheck() {
+    if (document.hidden) return;
     if (cachedSettings?.showInSidebar !== false && !document.getElementById('yt-org-sidebar-section')) {
       injectSidebarSection();
+    } else if (!hasHarvestedSidebarThisSession && sidebarHarvestAttempts < 3 && document.getElementById('yt-org-sidebar-section')) {
+      harvestSidebarSubscriptions();
     }
     if (cachedSettings?.showFeedFilter !== false && window.location.pathname.startsWith('/feed/subscriptions') && !document.getElementById('yt-org-feed-filter-container')) {
       checkAndInjectFeedFilter();
@@ -2567,6 +2797,18 @@
     if (pathname.startsWith('/feed/channels') && !document.getElementById('yt-org-sync-banner')) {
       checkAndInjectChannelsSyncBanner();
     }
+  }
+
+  // Active Polling Fallback (every 800ms)
+  setInterval(() => {
+    if (document.hidden) return;
+    runPeriodicDomCheck();
   }, 800);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      runPeriodicDomCheck();
+    }
+  });
 
 })();

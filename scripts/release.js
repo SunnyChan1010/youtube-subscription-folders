@@ -72,6 +72,10 @@ function updateAuditLedger(newVersion, oldVersion, releaseSummary, delta = null)
     if (stepsMatch) curSteps = parseInt(stepsMatch[1], 10);
     const toolsMatch = content.match(/total_tool_calls:\s*(\d+)/);
     if (toolsMatch) curTools = parseInt(toolsMatch[1], 10);
+    const outputMatch = content.match(/total_output_tokens:\s*(\d+)/);
+    if (outputMatch) curOutputK = Math.round(parseInt(outputMatch[1], 10) / 1000);
+    const contextMatch = content.match(/total_context_tokens:\s*(\d+)/);
+    if (contextMatch) curContextM = parseFloat((parseInt(contextMatch[1], 10) / 1000000).toFixed(1));
     const costMatch = content.match(/total_benchmark_cost_usd:\s*([0-9.]+)/);
     if (costMatch) curCost = parseFloat(costMatch[1]);
 
@@ -244,7 +248,7 @@ async function main() {
     headers,
     body: JSON.stringify({
       tag_name: tagName,
-      name: `v${newVersion} - ${customSummary || '動態牆自動推進、Shorts/直播過濾與極致效能優化'}`,
+      name: `v${newVersion} - ${customSummary || '版本更新與優化'}`,
       body: releaseBody,
       draft: false,
       prerelease: false
@@ -265,7 +269,7 @@ async function main() {
           method: 'PATCH',
           headers,
           body: JSON.stringify({
-            name: `v${newVersion} - ${customSummary || '動態牆自動推進、Shorts/直播過濾與極致效能優化'}`,
+            name: `v${newVersion} - ${customSummary || '版本更新與優化'}`,
             body: releaseBody
           })
         });

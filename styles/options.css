@@ -327,6 +327,8 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   transition: all 0.15s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: 64px;
 }
 
 .channel-card:hover {

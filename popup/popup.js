@@ -24,6 +24,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const chkOnlyLive = document.getElementById('chk-only-live');
   const btnOpenFeed = document.getElementById('btn-open-feed');
   const btnOpenOptions = document.getElementById('btn-open-options');
+  const btnSyncSubs = document.getElementById('btn-sync-subs');
   const btnAddFolder = document.getElementById('btn-add-folder');
   const btnManageAll = document.getElementById('btn-manage-all');
 
@@ -31,7 +32,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   let allChannels = {};
   let currentSettings = {};
   let foldersByChannelToken = new Map();
+  let popupIndexDirty = true;
+  let cachedSearchableChannels = null;
   let searchDebounceTimer = null;
+  let isPopupSyncing = false;
 
   function normalizePopupHandle(h) {
     if (!h) return '';
@@ -109,6 +113,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     foldersByChannelToken = nextIndex;
+  }
+
+  function ensurePopupSearchIndex() {
+    if (popupIndexDirty) {
+      rebuildPopupFolderIndex();
+      popupIndexDirty = false;
+    }
+    if (!cachedSearchableChannels) {
+      const list = [];
+      for (const ch of Object.values(allChannels || {})) {
+        if (!ch || typeof ch !== 'object') continue;
+        list.push({
+          ch,
+          nameLower: ch.name ? String(ch.name).toLowerCase() : '',
+          handleLower: ch.handle ? String(ch.handle).toLowerCase() : '',
+          idLower: ch.id ? String(ch.id).toLowerCase() : ''
+        });
+      }
+      cachedSearchableChannels = list;
+    }
   }
 
   function escapeHtml(str) {
@@ -201,16 +225,74 @@ document.addEventListener('DOMContentLoaded', async () => {
     allChannels = data.channels || {};
     const settings = data.settings || {};
     currentSettings = settings;
-    rebuildPopupFolderIndex();
+    popupIndexDirty = true;
+    cachedSearchableChannels = null;
 
     if (chkHideWatched) chkHideWatched.checked = Boolean(settings.hideWatched);
     if (chkHideShorts) chkHideShorts.checked = !!settings.hideShorts;
     if (chkOnlyLive) chkOnlyLive.checked = !!settings.onlyShowLive || !!settings.onlyLive;
 
     const totalAssigned = allFolders.reduce((acc, f) => acc + (f.channels?.length || 0), 0);
-    statsTextEl.textContent = `${allFolders.length} 個分組 · ${totalAssigned} 頻道歸類`;
+    const uncatCount = Array.isArray(data.uncategorizedChannels)
+      ? data.uncategorizedChannels.length
+      : (typeof YTFolderStorage.computeUncategorizedChannels === 'function'
+          ? YTFolderStorage.computeUncategorizedChannels(allFolders, allChannels).length
+          : 0);
+    statsTextEl.textContent = `${allFolders.length} 個分組 · ${totalAssigned} 已歸類` + (uncatCount > 0 ? ` · ${uncatCount} 未分類` : '');
 
     renderList(searchInput.value);
+  }
+
+  async function handlePopupSync() {
+    if (isPopupSyncing) return;
+    isPopupSyncing = true;
+    const originalBtnText = btnSyncSubs ? btnSyncSubs.textContent : '🔄';
+    if (btnSyncSubs) {
+      btnSyncSubs.disabled = true;
+      btnSyncSubs.textContent = '⏳';
+    }
+    const emptyCtaBtn = document.getElementById('popup-empty-sync-cta');
+    if (emptyCtaBtn) {
+      emptyCtaBtn.disabled = true;
+      const metaEl = emptyCtaBtn.querySelector('.folder-card-meta');
+      if (metaEl) metaEl.textContent = '正在同步 YouTube 訂閱頻道...';
+    }
+    if (statsTextEl) {
+      statsTextEl.textContent = '⏳ 正在同步 YouTube 訂閱...';
+    }
+
+    try {
+      await YTFolderStorage.seedDefaultFolderKeywordsIfEmpty?.();
+      const subsData = await YTSubscriptionService.fetchSubscribedChannels(true);
+      const liveList = Array.isArray(subsData?.channelsList) ? subsData.channelsList : [];
+      if (!subsData || !subsData.isLoggedIn || liveList.length === 0) {
+        if (statsTextEl) {
+          statsTextEl.textContent = subsData?.diagnosticHint || '同步失敗：請確認已登入 YouTube';
+        }
+        if (emptyCtaBtn) {
+          emptyCtaBtn.disabled = false;
+          const metaEl = emptyCtaBtn.querySelector('.folder-card-meta');
+          if (metaEl) metaEl.textContent = subsData?.diagnosticHint || '點擊重試同步訂閱頻道';
+        }
+        return;
+      }
+
+      await YTFolderStorage.enrichChannelsMetadata(liveList, { onlyUncategorized: true });
+      await refreshData();
+    } catch (err) {
+      if (statsTextEl) {
+        statsTextEl.textContent = `同步失敗：${err?.message || '未知錯誤'}`;
+      }
+      if (emptyCtaBtn) {
+        emptyCtaBtn.disabled = false;
+      }
+    } finally {
+      isPopupSyncing = false;
+      if (btnSyncSubs) {
+        btnSyncSubs.disabled = false;
+        btnSyncSubs.textContent = originalBtnText;
+      }
+    }
   }
 
   function renderList(searchQuery = '') {
@@ -218,6 +300,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     folderListEl.innerHTML = '';
 
     if (!query) {
+      if (Object.keys(allChannels).length === 0) {
+        const ctaCard = document.createElement('button');
+        ctaCard.type = 'button';
+        ctaCard.id = 'popup-empty-sync-cta';
+        ctaCard.className = 'folder-card';
+        ctaCard.style.cssText = 'width: 100%; text-align: left; color: var(--text-primary); font-family: inherit; border: 1px dashed rgba(255, 0, 51, 0.5); background: rgba(255, 0, 51, 0.08); margin-bottom: 4px;';
+        ctaCard.innerHTML = `
+          <div class="folder-card-main">
+            <span class="folder-card-icon">🔄</span>
+            <div class="folder-card-info">
+              <div class="folder-card-name">尚未同步訂閱頻道</div>
+              <div class="folder-card-meta">點擊立即同步 YouTube 訂閱並自動分類</div>
+            </div>
+          </div>
+        `;
+        ctaCard.addEventListener('click', handlePopupSync);
+        folderListEl.appendChild(ctaCard);
+      }
+
       allFolders.forEach(folder => {
         const count = folder.channels ? folder.channels.length : 0;
         const card = document.createElement('div');
@@ -251,6 +352,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    ensurePopupSearchIndex();
+
     // Search Mode
     const matchedFolders = allFolders.filter(f =>
       (f.name && f.name.toLowerCase().includes(query)) ||
@@ -258,11 +361,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       (f.description && f.description.toLowerCase().includes(query))
     );
 
-    const matchedChannels = Object.values(allChannels).filter(ch =>
-      (ch.name && ch.name.toLowerCase().includes(query)) ||
-      (ch.handle && ch.handle.toLowerCase().includes(query)) ||
-      (ch.id && ch.id.toLowerCase().includes(query))
-    );
+    const matchedChannels = [];
+    for (let i = 0; i < cachedSearchableChannels.length; i++) {
+      const entry = cachedSearchableChannels[i];
+      if (
+        entry.nameLower.includes(query) ||
+        entry.handleLower.includes(query) ||
+        entry.idLower.includes(query)
+      ) {
+        matchedChannels.push(entry.ch);
+      }
+    }
 
     if (matchedFolders.length === 0 && matchedChannels.length === 0) {
       folderListEl.innerHTML = `
@@ -445,6 +554,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     openOrSwitchToFeed();
   });
 
+  if (btnSyncSubs) {
+    btnSyncSubs.addEventListener('click', handlePopupSync);
+  }
+
   btnOpenOptions.addEventListener('click', () => {
     chrome.runtime.openOptionsPage();
   });
@@ -504,6 +617,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     inputNewFolderName.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
         handleCreateFolder();
       } else if (e.key === 'Escape') {
         e.preventDefault();

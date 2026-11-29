@@ -24,7 +24,8 @@ const YTFolderStorage = (() => {
     mutedFeedFolderIds: [],
     feedDurationFilter: 'all',
     expandedFolders: {},
-    dismissedOnboarding: false
+    dismissedOnboarding: false,
+    seededDefaultKeywords: false
   };
 
   function normalizeHandle(h) {
@@ -194,7 +195,7 @@ const YTFolderStorage = (() => {
   function sanitizeSettings(incoming) {
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return {};
     const clean = {};
-    const validKeys = ['hideWatched', 'hideShorts', 'onlyLive', 'onlyShowLive', 'showInSidebar', 'showFeedFilter', 'activeFeedFolderId', 'expandedFolders', 'dismissedOnboarding'];
+    const validKeys = ['hideWatched', 'hideShorts', 'onlyLive', 'onlyShowLive', 'showInSidebar', 'showFeedFilter', 'activeFeedFolderId', 'expandedFolders', 'dismissedOnboarding', 'seededDefaultKeywords'];
     for (const key of validKeys) {
       if (Object.prototype.hasOwnProperty.call(incoming, key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
         if (key === 'expandedFolders') {
@@ -1232,7 +1233,79 @@ const YTFolderStorage = (() => {
   }
 
   /**
-   * Pre-parses folder autoKeywords and initializes O(1) channel membership Sets
+   * Splits folder keyword rules into lowercased plain substrings and compiled safe RegExp instances once per folder.
+   */
+  function _compileKeywordRules(kwList) {
+    const keywords = Array.isArray(kwList)
+      ? kwList
+      : (typeof kwList === 'string' ? kwList.split(/[,，\n]/).map(k => k.trim()).filter(Boolean) : []);
+    const plainKeywords = [];
+    const regexRules = [];
+    for (let i = 0; i < keywords.length; i++) {
+      const kw = keywords[i];
+      if (!kw || typeof kw !== 'string') continue;
+      const cleanKw = kw.trim();
+      if (!cleanKw) continue;
+      if (cleanKw.charCodeAt(0) === 47) {
+        const lastSlash = cleanKw.lastIndexOf('/');
+        if (lastSlash > 1) {
+          const pattern = cleanKw.slice(1, lastSlash);
+          const rawFlags = cleanKw.slice(lastSlash + 1) || 'i';
+          const re = getCompiledSafeRegex(pattern, rawFlags);
+          if (re) regexRules.push(re);
+          continue;
+        }
+      }
+      plainKeywords.push(cleanKw.toLowerCase());
+    }
+    return { plainKeywords, regexRules };
+  }
+
+  /**
+   * Pre-normalizes channel name, handle, and description once prior to multi-folder rule evaluation.
+   */
+  function _prepareChannelMatchTarget(name, handle, desc) {
+    const safeName = String(name || '').slice(0, 300);
+    const safeHandle = String(handle || '').slice(0, 150);
+    const safeDesc = String(desc || '').slice(0, 500);
+    const nameLower = safeName.toLowerCase();
+    const handleLower = safeHandle.toLowerCase();
+    const handleBareLower = handleLower.startsWith('@') ? handleLower.slice(1) : handleLower;
+    const descLower = safeDesc.toLowerCase();
+    return { safeName, safeHandle, safeDesc, nameLower, handleBareLower, descLower };
+  }
+
+  /**
+   * Evaluates precompiled keyword rules against a pre-normalized channel target.
+   */
+  function _matchesCompiledRules(target, compiled) {
+    if (!target || !compiled) return false;
+    const { plainKeywords, regexRules } = compiled;
+    for (let i = 0; i < plainKeywords.length; i++) {
+      const kw = plainKeywords[i];
+      if (
+        target.nameLower.includes(kw) ||
+        target.handleBareLower.includes(kw) ||
+        (target.descLower && target.descLower.includes(kw))
+      ) {
+        return true;
+      }
+    }
+    for (let i = 0; i < regexRules.length; i++) {
+      const re = regexRules[i];
+      if (
+        re.test(target.safeName) ||
+        re.test(target.safeHandle) ||
+        re.test(target.safeDesc)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Pre-parses folder autoKeywords, precompiles rules, and initializes O(1) channel membership Sets
    * prior to batch channel loops.
    */
   function _prepareKeywordFolders(folders) {
@@ -1246,12 +1319,15 @@ const YTFolderStorage = (() => {
             ? folder.autoKeywords.split(/[,，\n]/).map(k => k.trim()).filter(Boolean)
             : []);
       if (kwList.length === 0) continue;
+      const compiled = _compileKeywordRules(kwList);
+      if (compiled.plainKeywords.length === 0 && compiled.regexRules.length === 0) continue;
       if (!Array.isArray(folder.channels)) {
         folder.channels = [];
       }
       prepared.push({
         folder,
         kwList,
+        compiled,
         channelSet: new Set(folder.channels)
       });
     }
@@ -1406,7 +1482,7 @@ const YTFolderStorage = (() => {
 
       // 1. Build a comprehensive set of tokens/IDs/handles to remove
       const matchingIds = new Set();
-      const namesToPurge = new Set();
+      const namesToPurgeMap = new Map();
 
       for (const item of channelsList) {
         if (!item) continue;
@@ -1429,9 +1505,27 @@ const YTFolderStorage = (() => {
           matchingIds.add('@' + normHandle);
         }
         if (nameLower && nameLower !== targetLower) {
-          namesToPurge.add(nameLower);
+          let bucket = namesToPurgeMap.get(nameLower);
+          if (!bucket) {
+            bucket = [];
+            namesToPurgeMap.set(nameLower, bucket);
+          }
+          bucket.push(item);
         }
       }
+
+      const matchesNameBucket = (chNameLower, ch) => {
+        if (!chNameLower) return false;
+        const bucket = namesToPurgeMap.get(chNameLower);
+        if (!bucket) return false;
+        for (let i = 0; i < bucket.length; i++) {
+          const item = bucket[i];
+          if (!isDistinctChannel(item.id, item.handle, ch.id, ch.handle)) {
+            return true;
+          }
+        }
+        return false;
+      };
 
       // 2. Expand matches using channels dictionary
       const keysToDelete = new Set();
@@ -1444,16 +1538,7 @@ const YTFolderStorage = (() => {
         const chHandleLower = (ch.handle || '').toLowerCase();
         const chNameLower = (ch.name || '').trim().toLowerCase();
 
-        let isNameMatched = false;
-        if (chNameLower && namesToPurge.has(chNameLower)) {
-          for (const item of channelsList) {
-            const iName = (item.name || '').trim().toLowerCase();
-            if (iName === chNameLower && !isDistinctChannel(item.id, item.handle, ch.id, ch.handle)) {
-              isNameMatched = true;
-              break;
-            }
-          }
-        }
+        const isNameMatched = matchesNameBucket(chNameLower, ch);
 
         const isMatch = (
           matchingIds.has(kLower) ||
@@ -1513,12 +1598,8 @@ const YTFolderStorage = (() => {
               const hNorm = normalizeHandle(ch.handle);
               if (hNorm && matchingIds.has(hNorm)) return false;
             }
-            if (ch.name && namesToPurge.has(ch.name.trim().toLowerCase())) {
-              for (const item of channelsList) {
-                if ((item.name || '').trim().toLowerCase() === ch.name.trim().toLowerCase() && !isDistinctChannel(item.id, item.handle, ch.id, ch.handle)) {
-                  return false;
-                }
-              }
+            if (ch.name && matchesNameBucket(ch.name.trim().toLowerCase(), ch)) {
+              return false;
             }
           }
 
@@ -1547,35 +1628,202 @@ const YTFolderStorage = (() => {
     });
   }
 
-  /**
-   * Enriches stored channels metadata (avatarUrl, name, handle) from live YouTube subscription data.
-   */
-  async function enrichChannelsMetadata(liveChannelsList = []) {
-    if (!Array.isArray(liveChannelsList) || liveChannelsList.length === 0) {
-      return { updatedCount: 0 };
+  function _resolveDefaultFolderKeywords() {
+    if (typeof YTFolderUtils !== 'undefined' && YTFolderUtils && YTFolderUtils.DEFAULT_FOLDER_KEYWORDS) {
+      return YTFolderUtils.DEFAULT_FOLDER_KEYWORDS;
     }
+    if (typeof globalThis !== 'undefined') {
+      if (globalThis.DEFAULT_FOLDER_KEYWORDS) return globalThis.DEFAULT_FOLDER_KEYWORDS;
+      if (globalThis.YTFolderUtils && globalThis.YTFolderUtils.DEFAULT_FOLDER_KEYWORDS) {
+        return globalThis.YTFolderUtils.DEFAULT_FOLDER_KEYWORDS;
+      }
+    }
+    if (typeof YT_INITIAL_DATA !== 'undefined' && YT_INITIAL_DATA && Array.isArray(YT_INITIAL_DATA.folders)) {
+      const map = {};
+      for (const f of YT_INITIAL_DATA.folders) {
+        if (f && f.id && Array.isArray(f.autoKeywords) && f.autoKeywords.length > 0) {
+          map[f.id] = f.autoKeywords;
+        }
+      }
+      if (Object.keys(map).length > 0) return map;
+    }
+    if (typeof require !== 'undefined') {
+      try {
+        const initData = require('./initial_data.js');
+        if (initData && initData.DEFAULT_FOLDER_KEYWORDS) {
+          return initData.DEFAULT_FOLDER_KEYWORDS;
+        }
+        if (initData && initData.YTFolderUtils && initData.YTFolderUtils.DEFAULT_FOLDER_KEYWORDS) {
+          return initData.YTFolderUtils.DEFAULT_FOLDER_KEYWORDS;
+        }
+        if (initData && Array.isArray(initData.folders)) {
+          const map = {};
+          for (const f of initData.folders) {
+            if (f && f.id && Array.isArray(f.autoKeywords) && f.autoKeywords.length > 0) {
+              map[f.id] = f.autoKeywords;
+            }
+          }
+          if (Object.keys(map).length > 0) return map;
+        }
+      } catch (e) {}
+    }
+    return {};
+  }
+
+  /**
+   * One-time migration for upgraded v1.4.0 installations: seeds starter autoKeywords
+   * into empty default folders when no folders have any keywords yet.
+   */
+  async function seedDefaultFolderKeywordsIfEmpty() {
+    return withStorageLock(async () => {
+      const raw = await getRaw([STORAGE_KEYS.FOLDERS, STORAGE_KEYS.SETTINGS, STORAGE_KEYS.INITIALIZED]);
+      const initialSettings = _mergeSettingsFromRaw(raw[STORAGE_KEYS.SETTINGS]);
+      if (initialSettings.seededDefaultKeywords === true) {
+        return { seeded: false, updatedFoldersCount: 0 };
+      }
+
+      const folders = await _getFoldersUnlocked(raw);
+      const settings = _mergeSettingsFromRaw(raw[STORAGE_KEYS.SETTINGS]);
+      const defaultKeywordsMap = _resolveDefaultFolderKeywords();
+
+      const hasAnyKeywords = folders.some(f => f && Array.isArray(f.autoKeywords) && f.autoKeywords.length > 0);
+      let updatedFoldersCount = 0;
+
+      if (!hasAnyKeywords && defaultKeywordsMap && typeof defaultKeywordsMap === 'object') {
+        for (const f of folders) {
+          if (!f || !f.id) continue;
+          const starter = Object.prototype.hasOwnProperty.call(defaultKeywordsMap, f.id)
+            ? defaultKeywordsMap[f.id]
+            : null;
+          const hasEmptyKeywords = !Array.isArray(f.autoKeywords) || f.autoKeywords.length === 0;
+          const hasNoChannels = !f.channels || f.channels.length === 0;
+          if (Array.isArray(starter) && starter.length > 0 && hasEmptyKeywords && hasNoChannels) {
+            f.autoKeywords = [...starter];
+            updatedFoldersCount++;
+          }
+        }
+      }
+
+      settings.seededDefaultKeywords = true;
+      const payload = { [STORAGE_KEYS.SETTINGS]: settings };
+      if (updatedFoldersCount > 0) {
+        payload[STORAGE_KEYS.FOLDERS] = folders;
+      }
+      await setRaw(payload);
+      if (updatedFoldersCount > 0) {
+        notifyChange();
+      }
+
+      return {
+        seeded: updatedFoldersCount > 0,
+        updatedFoldersCount
+      };
+    });
+  }
+
+  /**
+   * Enriches stored channels metadata (avatarUrl, name, handle, description) from live YouTube subscription data.
+   * When `options.onlyUncategorized === true`, skips auto-categorization for channels already in any folder.
+   */
+  async function enrichChannelsMetadata(liveChannelsList = [], options = {}) {
+    if (!Array.isArray(liveChannelsList) || liveChannelsList.length === 0) {
+      return { updatedCount: 0, newChannelsCount: 0, autoCategorizedCount: 0 };
+    }
+
+    const onlyUncategorized = Boolean(options && options.onlyUncategorized);
 
     return withStorageLock(async () => {
       const raw = await getRaw([STORAGE_KEYS.FOLDERS, STORAGE_KEYS.CHANNELS, STORAGE_KEYS.INITIALIZED]);
       const folders = await _getFoldersUnlocked(raw);
       const channels = await _getChannelsUnlocked(raw);
       let updatedCount = 0;
+      let newChannelsCount = 0;
+      let autoCategorizedCount = 0;
       let foldersChanged = false;
 
       // Pre-parse autoKeywords and build O(1) membership sets once before channel loop
       const preparedKeywordFolders = _prepareKeywordFolders(folders);
 
-      // Build O(1) lookup index for existing channels
+      // Build O(1) lookup index for existing channels once (reused for lookup & categorization checks)
       const keyByIdOrHandle = new Map();
+      const setKeyIndex = (token, key, ch) => {
+        if (!token) return;
+        const existingKey = keyByIdOrHandle.get(token);
+        if (existingKey) {
+          const existingCh = channels[existingKey];
+          if (existingCh && existingCh.id && String(existingCh.id).startsWith('UC') && (!ch.id || !String(ch.id).startsWith('UC'))) {
+            return;
+          }
+        }
+        keyByIdOrHandle.set(token, key);
+      };
       for (const [key, ch] of Object.entries(channels)) {
-        if (!ch) continue;
-        keyByIdOrHandle.set(key.toLowerCase(), key);
-        const kNorm = normalizeHandle(key);
-        if (kNorm) keyByIdOrHandle.set(kNorm, key);
-        if (ch.id) keyByIdOrHandle.set(ch.id.toLowerCase(), key);
+        if (!ch || typeof ch !== 'object') continue;
+        if (key && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+          const kLower = String(key).trim().toLowerCase();
+          if (kLower) setKeyIndex(kLower, key, ch);
+          const kNorm = normalizeHandle(key);
+          if (kNorm) {
+            setKeyIndex(kNorm, key, ch);
+            if (kLower.startsWith('@')) setKeyIndex('@' + kNorm, key, ch);
+          }
+        }
+        if (ch.id) {
+          const idLower = String(ch.id).trim().toLowerCase();
+          if (idLower) setKeyIndex(idLower, key, ch);
+          if (idLower.startsWith('@')) {
+            const idNh = normalizeHandle(idLower);
+            if (idNh) {
+              setKeyIndex(idNh, key, ch);
+              setKeyIndex('@' + idNh, key, ch);
+            }
+          }
+        }
         if (ch.handle) {
           const chH = normalizeHandle(ch.handle);
-          if (chH) keyByIdOrHandle.set(chH, key);
+          if (chH) {
+            setKeyIndex(chH, key, ch);
+            setKeyIndex('@' + chH, key, ch);
+          }
+        }
+      }
+
+      // Build O(1) set of already-categorized channel tokens when onlyUncategorized is enabled
+      let alreadyCategorizedTokens = null;
+      if (onlyUncategorized) {
+        alreadyCategorizedTokens = new Set();
+        for (const f of folders) {
+          if (!f || !Array.isArray(f.channels)) continue;
+          for (const chRef of f.channels) {
+            if (!chRef) continue;
+            const refStr = String(chRef).trim();
+            if (!refStr) continue;
+            const refLower = refStr.toLowerCase();
+            alreadyCategorizedTokens.add(refLower);
+            const nh = normalizeHandle(refStr);
+            if (nh) {
+              alreadyCategorizedTokens.add(nh);
+              alreadyCategorizedTokens.add('@' + nh);
+            }
+            const resolvedKey = Object.prototype.hasOwnProperty.call(channels, refStr)
+              ? refStr
+              : (keyByIdOrHandle.get(refLower) ||
+                 (nh ? (keyByIdOrHandle.get(nh) || keyByIdOrHandle.get('@' + nh)) : null));
+            const chObj = resolvedKey ? channels[resolvedKey] : null;
+            if (chObj) {
+              if (chObj.id) {
+                const cidLower = String(chObj.id).trim().toLowerCase();
+                if (cidLower) alreadyCategorizedTokens.add(cidLower);
+              }
+              if (chObj.handle) {
+                const chH = normalizeHandle(chObj.handle);
+                if (chH) {
+                  alreadyCategorizedTokens.add(chH);
+                  alreadyCategorizedTokens.add('@' + chH);
+                }
+              }
+            }
+          }
         }
       }
 
@@ -1586,6 +1834,9 @@ const YTFolderStorage = (() => {
         const lNormHandle = normalizeHandle(lHandle);
         const lName = liveCh.name ? String(liveCh.name).trim() : '';
         const lAvatar = sanitizeAvatarUrl(liveCh.avatarUrl);
+        const lDesc = (liveCh.description && typeof liveCh.description === 'string')
+          ? liveCh.description.trim().slice(0, 500)
+          : '';
 
         if (!lId && !lHandle) continue;
         if (checkSystemActionTitle(lName) || checkSystemActionTitle(lHandle) || checkSystemActionTitle(lId)) continue;
@@ -1615,6 +1866,10 @@ const YTFolderStorage = (() => {
             target.id = lId;
             changed = true;
           }
+          if (lDesc && target.description !== lDesc) {
+            target.description = lDesc;
+            changed = true;
+          }
           if (target.isSubscribed !== true) {
             target.isSubscribed = true;
             changed = true;
@@ -1635,29 +1890,58 @@ const YTFolderStorage = (() => {
             avatarUrl: lAvatar || '',
             isSubscribed: true
           };
+          if (lDesc) {
+            newCh.description = lDesc;
+          }
           channels[lId] = newCh;
           keyByIdOrHandle.set(lId.toLowerCase(), lId);
-          if (lNormHandle) keyByIdOrHandle.set(lNormHandle, lId);
+          if (lNormHandle) {
+            keyByIdOrHandle.set(lNormHandle, lId);
+            keyByIdOrHandle.set('@' + lNormHandle, lId);
+          }
           updatedCount++;
+          newChannelsCount++;
           targetObj = newCh;
         }
 
-        // Phase 4.1: Smart Auto-Categorization based on pre-indexed autoKeywords & Set membership
+        // Phase 4.1: Smart Auto-Categorization based on precompiled rules & Set membership
         if (targetObj && preparedKeywordFolders.length > 0) {
           const evalId = targetObj.id || lId;
-          const evalName = targetObj.name || lName;
+          const evalIdLower = evalId ? String(evalId).trim().toLowerCase() : '';
+          const lIdLower = lId ? lId.toLowerCase() : '';
           const evalHandle = targetObj.handle || lHandle;
-          const evalDesc = liveCh.description || targetObj.description || '';
-          for (let i = 0; i < preparedKeywordFolders.length; i++) {
-            const entry = preparedKeywordFolders[i];
-            if (entry.channelSet.has(evalId)) continue;
-            const matched = evalDesc
-              ? matchesAutoKeywords({ name: evalName, handle: evalHandle, description: evalDesc }, entry.kwList)
-              : matchesAutoKeywords(evalName, evalHandle, entry.kwList);
-            if (matched) {
-              entry.folder.channels.push(evalId);
-              entry.channelSet.add(evalId);
-              foldersChanged = true;
+          const evalHandleNorm = normalizeHandle(evalHandle);
+          const isAlreadyCategorized = onlyUncategorized && alreadyCategorizedTokens && (
+            (evalIdLower && alreadyCategorizedTokens.has(evalIdLower)) ||
+            (lIdLower && alreadyCategorizedTokens.has(lIdLower)) ||
+            (evalHandleNorm && (alreadyCategorizedTokens.has(evalHandleNorm) || alreadyCategorizedTokens.has('@' + evalHandleNorm)))
+          );
+
+          if (!isAlreadyCategorized) {
+            const evalName = targetObj.name || lName;
+            const evalDesc = lDesc || targetObj.description || '';
+            const matchTarget = _prepareChannelMatchTarget(evalName, evalHandle, evalDesc);
+            let matchedAnyFolder = false;
+            for (let i = 0; i < preparedKeywordFolders.length; i++) {
+              const entry = preparedKeywordFolders[i];
+              if (entry.channelSet.has(evalId)) continue;
+              if (_matchesCompiledRules(matchTarget, entry.compiled)) {
+                entry.folder.channels.push(evalId);
+                entry.channelSet.add(evalId);
+                foldersChanged = true;
+                matchedAnyFolder = true;
+              }
+            }
+            if (matchedAnyFolder) {
+              autoCategorizedCount++;
+              if (alreadyCategorizedTokens) {
+                if (evalIdLower) alreadyCategorizedTokens.add(evalIdLower);
+                if (lIdLower) alreadyCategorizedTokens.add(lIdLower);
+                if (evalHandleNorm) {
+                  alreadyCategorizedTokens.add(evalHandleNorm);
+                  alreadyCategorizedTokens.add('@' + evalHandleNorm);
+                }
+              }
             }
           }
         }
@@ -1672,7 +1956,7 @@ const YTFolderStorage = (() => {
         notifyChange();
       }
 
-      return { updatedCount };
+      return { updatedCount, newChannelsCount, autoCategorizedCount };
     });
   }
 
@@ -1876,17 +2160,15 @@ const YTFolderStorage = (() => {
         keyByToken.set(String(targetKey).toLowerCase(), targetKey);
         if (normH) keyByToken.set(normH, targetKey);
 
-        // Phase 4.1: Smart Auto-Categorization based on pre-indexed autoKeywords & Set membership
+        // Phase 4.1: Smart Auto-Categorization based on precompiled rules & Set membership
         if (preparedKeywordFolders.length > 0) {
           const evalName = ch.name || targetKey;
           const evalDesc = ch.description || existingCh?.description || '';
+          const matchTarget = _prepareChannelMatchTarget(evalName, ch.handle, evalDesc);
           for (let i = 0; i < preparedKeywordFolders.length; i++) {
             const entry = preparedKeywordFolders[i];
             if (entry.channelSet.has(targetKey)) continue;
-            const matched = evalDesc
-              ? matchesAutoKeywords({ name: evalName, handle: ch.handle, description: evalDesc }, entry.kwList)
-              : matchesAutoKeywords(evalName, ch.handle, entry.kwList);
-            if (matched) {
+            if (_matchesCompiledRules(matchTarget, entry.compiled)) {
               entry.folder.channels.push(targetKey);
               entry.channelSet.add(targetKey);
               foldersChanged = true;
@@ -2462,6 +2744,8 @@ const YTFolderStorage = (() => {
       const keywordFolderEntries = [];
       for (const f of folders) {
         if (!f || !Array.isArray(f.autoKeywords) || f.autoKeywords.length === 0) continue;
+        const compiled = _compileKeywordRules(f.autoKeywords);
+        if (compiled.plainKeywords.length === 0 && compiled.regexRules.length === 0) continue;
         if (!Array.isArray(f.channels)) {
           f.channels = [];
         }
@@ -2472,34 +2756,37 @@ const YTFolderStorage = (() => {
           const canon = canonicalizeChannelId(existingId, subscribedChannels, channelIndex);
           if (canon) canonSet.add(canon);
         }
-        keywordFolderEntries.push({ folder: f, canonSet });
+        keywordFolderEntries.push({ folder: f, compiled, canonSet });
       }
 
       let matchedChannelsCount = 0;
       let totalAssignments = 0;
       const affectedFolderIdSet = new Set();
 
-      for (const ch of candidateChannels) {
-        if (!ch || !ch.id || checkSystemActionTitle(ch.name)) {
-          continue;
-        }
-        const targetId = canonicalizeChannelId(ch.id, subscribedChannels, channelIndex);
-        if (!targetId) continue;
+      if (keywordFolderEntries.length > 0) {
+        for (const ch of candidateChannels) {
+          if (!ch || !ch.id || checkSystemActionTitle(ch.name)) {
+            continue;
+          }
+          const targetId = canonicalizeChannelId(ch.id, subscribedChannels, channelIndex);
+          if (!targetId) continue;
 
-        let channelMatchedAny = false;
-        for (let i = 0; i < keywordFolderEntries.length; i++) {
-          const { folder, canonSet } = keywordFolderEntries[i];
-          if (canonSet.has(targetId) || canonSet.has(ch.id)) continue;
-          if (!matchesAutoKeywords(ch, folder.autoKeywords)) continue;
-          folder.channels.push(targetId);
-          canonSet.add(targetId);
-          canonSet.add(ch.id);
-          totalAssignments++;
-          affectedFolderIdSet.add(folder.id);
-          channelMatchedAny = true;
-        }
-        if (channelMatchedAny) {
-          matchedChannelsCount++;
+          const matchTarget = _prepareChannelMatchTarget(ch.name || ch.title || '', ch.handle || '', ch.description || '');
+          let channelMatchedAny = false;
+          for (let i = 0; i < keywordFolderEntries.length; i++) {
+            const { folder, compiled, canonSet } = keywordFolderEntries[i];
+            if (canonSet.has(targetId) || canonSet.has(ch.id)) continue;
+            if (!_matchesCompiledRules(matchTarget, compiled)) continue;
+            folder.channels.push(targetId);
+            canonSet.add(targetId);
+            canonSet.add(ch.id);
+            totalAssignments++;
+            affectedFolderIdSet.add(folder.id);
+            channelMatchedAny = true;
+          }
+          if (channelMatchedAny) {
+            matchedChannelsCount++;
+          }
         }
       }
 
@@ -2550,6 +2837,7 @@ const YTFolderStorage = (() => {
     batchRemoveChannelsFromFolder,
     removeChannelFromAllFolders,
     batchRemoveUnsubscribedChannels,
+    seedDefaultFolderKeywordsIfEmpty,
     enrichChannelsMetadata,
     toggleChannelInFolder,
     getFoldersByChannel,

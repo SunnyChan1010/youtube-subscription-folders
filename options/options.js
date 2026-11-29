@@ -21,6 +21,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   let activeFolderId = null;
   let editingFolderId = null;
   let uncategorizedChannels = [];
+  let cachedChannelLookupByToken = new Map();
 
   // DOM Elements
   const foldersListEl = document.getElementById('folders-list-el');
@@ -42,6 +43,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnCheckUnsubscribed = document.getElementById('btn-check-unsubscribed');
   const btnCloudSync = document.getElementById('btn-cloud-sync');
   const btnAutoCategorize = document.getElementById('btn-auto-categorize');
+  const btnSyncSubscriptions = document.getElementById('btn-sync-subscriptions');
+  let isSyncingSubscriptions = false;
+  let lastSyncDiagnostic = '';
 
   // Bulk Action Bar Elements
   const bulkActionBar = document.getElementById('bulk-action-bar');
@@ -238,7 +242,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { id: cleanHandle, handle: cleanHandle };
   }
 
-  async function loadData() {
+  function rebuildChannelLookupCache() {
+    const nextMap = new Map();
+    if (allChannels && typeof allChannels === 'object') {
+      for (const [k, c] of Object.entries(allChannels)) {
+        if (!c || typeof c !== 'object') continue;
+        if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+          nextMap.set(String(k).trim().toLowerCase(), c);
+        }
+        if (c.id) {
+          nextMap.set(String(c.id).trim().toLowerCase(), c);
+        }
+        if (c.handle) {
+          const nh = String(c.handle).trim().toLowerCase().replace(/^@/, '');
+          if (nh) {
+            nextMap.set(nh, c);
+            nextMap.set('@' + nh, c);
+          }
+        }
+      }
+    }
+    cachedChannelLookupByToken = nextMap;
+  }
+
+  async function loadData({ skipRender = false } = {}) {
     const data = await YTFolderStorage.getAllData();
     allFolders = Array.isArray(data.folders) ? data.folders : [];
     allChannels = data.channels || {};
@@ -246,14 +273,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       ? data.uncategorizedChannels
       : await YTFolderStorage.getUncategorizedChannels();
 
+    rebuildChannelLookupCache();
+
     if (!activeFolderId && allFolders.length > 0) {
       activeFolderId = allFolders[0].id;
     } else if (activeFolderId && activeFolderId !== '__uncategorized__' && !allFolders.find(f => f.id === activeFolderId)) {
       activeFolderId = allFolders.length > 0 ? allFolders[0].id : null;
     }
 
-    renderFolders();
-    renderActiveFolderChannels();
+    if (!skipRender) {
+      renderFolders();
+      renderActiveFolderChannels();
+    }
   }
 
   function renderFolders(searchQuery = '') {
@@ -366,9 +397,127 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  const CHANNEL_RENDER_BATCH_SIZE = 120;
   let bulkBarListenersBound = false;
+  let gridDelegationBound = false;
   let currentlyDisplayedChannels = [];
   let lastSelectedChannelIndex = -1;
+  let channelsIntersectionObserver = null;
+  let renderedCount = 0;
+  let renderedCheckboxesByIndex = [];
+  let currentGridRenderMode = 'none';
+  let currentGridOptionsHtml = '';
+  let currentGridHasOtherFolders = false;
+  let currentActiveFolderObj = null;
+  let currentRenderSessionId = 0;
+
+  function disconnectChannelsObserver() {
+    if (channelsIntersectionObserver) {
+      channelsIntersectionObserver.disconnect();
+      channelsIntersectionObserver = null;
+    }
+  }
+
+  function hydrateChannelCardSelect(selectEl) {
+    if (!selectEl || selectEl.dataset.hydrated === '1') return;
+    if (currentGridOptionsHtml) {
+      selectEl.insertAdjacentHTML('beforeend', currentGridOptionsHtml);
+    }
+    selectEl.dataset.hydrated = '1';
+  }
+
+  function syncCheckboxAtIndex(i, checked) {
+    if (i < 0 || i >= renderedCount) return;
+    const cb = renderedCheckboxesByIndex[i] ||
+      channelsGridEl.querySelector(`.channel-card[data-card-index="${i}"] .channel-card-checkbox`);
+    if (cb) cb.checked = checked;
+  }
+
+  function setupChannelsGridDelegation() {
+    if (gridDelegationBound || !channelsGridEl) return;
+    gridDelegationBound = true;
+
+    channelsGridEl.addEventListener('pointerdown', (e) => {
+      const sel = e.target.closest('.select-folder-assign, .select-folder-move');
+      if (sel) hydrateChannelCardSelect(sel);
+    });
+
+    channelsGridEl.addEventListener('focusin', (e) => {
+      const sel = e.target.closest('.select-folder-assign, .select-folder-move');
+      if (sel) hydrateChannelCardSelect(sel);
+    });
+
+    channelsGridEl.addEventListener('click', async (e) => {
+      if (e.target.closest('#btn-load-more-channels')) {
+        appendNextChannelBatch(currentRenderSessionId);
+        return;
+      }
+
+      const card = e.target.closest('.channel-card');
+      if (!card) return;
+
+      const idx = Number(card.dataset.cardIndex);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= currentlyDisplayedChannels.length) return;
+      const ch = currentlyDisplayedChannels[idx];
+      if (!ch) return;
+
+      const chk = e.target.closest('.channel-card-checkbox');
+      if (chk) {
+        e.stopPropagation();
+        handleChannelSelection(idx, chk.checked, e.shiftKey);
+        return;
+      }
+
+      const removeBtn = e.target.closest('.btn-remove-channel');
+      if (removeBtn) {
+        e.stopPropagation();
+        if (!currentActiveFolderObj) return;
+        await YTFolderStorage.removeChannelFromFolder(currentActiveFolderObj.id, ch.id);
+        showToast(`已自「${currentActiveFolderObj.name}」移除「${ch.name || ch.handle || ch.id}」`);
+        await loadData();
+        return;
+      }
+
+      if (e.target.closest('a, button, select, input')) return;
+      const chKey = card.dataset.channelKey || ch.id || ch.handle || '';
+      const isNowChecked = !selectedChannelKeys.has(chKey);
+      syncCheckboxAtIndex(idx, isNowChecked);
+      handleChannelSelection(idx, isNowChecked, e.shiftKey);
+    });
+
+    channelsGridEl.addEventListener('change', async (e) => {
+      const assignSelect = e.target.closest('.select-folder-assign');
+      if (assignSelect) {
+        const card = assignSelect.closest('.channel-card');
+        if (!card) return;
+        const idx = Number(card.dataset.cardIndex);
+        const ch = currentlyDisplayedChannels[idx];
+        const targetFolderId = assignSelect.value;
+        if (ch && targetFolderId) {
+          await YTFolderStorage.addChannelToFolder(targetFolderId, ch);
+          const targetFolder = allFolders.find(f => f.id === targetFolderId);
+          showToast(`已將「${ch.name || ch.handle || ch.id}」指派至「${targetFolder?.name || '分組'}」`);
+          await loadData();
+        }
+        return;
+      }
+
+      const moveSelect = e.target.closest('.select-folder-move');
+      if (moveSelect) {
+        const card = moveSelect.closest('.channel-card');
+        if (!card) return;
+        const idx = Number(card.dataset.cardIndex);
+        const ch = currentlyDisplayedChannels[idx];
+        const targetFolderId = moveSelect.value;
+        if (ch && currentActiveFolderObj && targetFolderId) {
+          const targetFolder = allFolders.find(f => f.id === targetFolderId);
+          await YTFolderStorage.batchMoveChannels(currentActiveFolderObj.id, targetFolderId, [ch.id || ch.handle]);
+          showToast(`已將「${ch.name || ch.handle || ch.id}」移至「${targetFolder?.name || '分組'}」`);
+          await loadData();
+        }
+      }
+    });
+  }
 
   function updateBulkActionBar(displayedChannels) {
     if (!bulkActionBar) return;
@@ -426,6 +575,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           else selectedChannelKeys.delete(k);
         }
       }
+      const domStart = Math.max(0, start);
+      const domEnd = Math.min(end, renderedCount - 1);
+      for (let i = domStart; i <= domEnd; i++) {
+        const item = currentlyDisplayedChannels[i];
+        const k = item ? (item.id || item.handle) : null;
+        syncCheckboxAtIndex(i, k ? selectedChannelKeys.has(k) : isChecked);
+      }
     } else {
       const item = currentlyDisplayedChannels[index];
       const k = item ? (item.id || item.handle) : null;
@@ -433,15 +589,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (isChecked) selectedChannelKeys.add(k);
         else selectedChannelKeys.delete(k);
       }
+      syncCheckboxAtIndex(index, k ? selectedChannelKeys.has(k) : isChecked);
     }
     lastSelectedChannelIndex = index;
-
-    // Synchronize checkboxes in DOM
-    const allCheckboxes = channelsGridEl.querySelectorAll('.channel-card-checkbox');
-    allCheckboxes.forEach(cb => {
-      const key = cb.dataset.channelKey;
-      cb.checked = selectedChannelKeys.has(key);
-    });
 
     updateBulkActionBar(currentlyDisplayedChannels);
   }
@@ -461,10 +611,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           selectedChannelKeys.clear();
         }
         lastSelectedChannelIndex = -1;
-        const allCheckboxes = channelsGridEl.querySelectorAll('.channel-card-checkbox');
-        allCheckboxes.forEach(cb => {
-          cb.checked = bulkSelectAll.checked;
-        });
+        for (let i = 0; i < renderedCount; i++) {
+          const cb = renderedCheckboxesByIndex[i];
+          if (cb) cb.checked = bulkSelectAll.checked;
+        }
         updateBulkActionBar(currentlyDisplayedChannels);
       };
     }
@@ -506,10 +656,124 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function buildChannelCardHtml(ch, defaultAvatar, mode, hasOtherFolders) {
+    const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
+    const chKey = ch.id || ch.handle || '';
+    const chUrl = ch.handle ? `https://www.youtube.com/${ch.handle}` : `https://www.youtube.com/channel/${ch.id}`;
+
+    let actionsHtml = '';
+    if (mode === 'uncategorized') {
+      actionsHtml = `
+        <div class="channel-card-actions">
+          <select class="select-folder-assign input-text" data-hydrated="0" style="padding: 4px 8px; font-size: 12px; width: 140px;">
+            <option value="">＋指派分組...</option>
+          </select>
+        </div>
+      `;
+    } else {
+      actionsHtml = `
+        <div class="channel-card-actions" style="display: flex; align-items: center; gap: 6px;">
+          ${hasOtherFolders ? `
+            <select class="select-folder-move input-text" data-hydrated="0" style="padding: 4px 6px; font-size: 11.5px; width: 110px;" title="移動至其他分組">
+              <option value="">移至分組...</option>
+            </select>
+          ` : ''}
+          <button class="btn-icon-sm btn-remove-channel" title="自此分組移除">✕</button>
+        </div>
+      `;
+    }
+
+    return `
+      <input type="checkbox" class="channel-card-checkbox" data-channel-key="${escapeHtml(chKey)}" ${selectedChannelKeys.has(chKey) ? 'checked' : ''} style="cursor: pointer; margin-right: 2px;" />
+      <img class="channel-card-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" loading="lazy" decoding="async" alt="" />
+      <div class="channel-card-info">
+        <a class="channel-card-title" href="${sanitizeUrl(chUrl)}" target="_blank" title="在 YouTube 開啟此頻道">${escapeHtml(ch.name || ch.handle || ch.id)}</a>
+        <div class="channel-card-handle">${escapeHtml(ch.handle || ch.id)}</div>
+      </div>
+      ${actionsHtml}
+    `;
+  }
+
+  function appendNextChannelBatch(renderSessionId) {
+    if (renderSessionId !== currentRenderSessionId) return;
+
+    const oldSentinel = document.getElementById('channels-load-more-sentinel');
+    if (oldSentinel) {
+      if (channelsIntersectionObserver) {
+        channelsIntersectionObserver.unobserve(oldSentinel);
+      }
+      oldSentinel.remove();
+    }
+
+    const total = currentlyDisplayedChannels.length;
+    const start = renderedCount;
+    const end = Math.min(total, start + CHANNEL_RENDER_BATCH_SIZE);
+    if (start >= end) {
+      disconnectChannelsObserver();
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    const defaultAvatar = DEFAULT_AVATAR;
+
+    for (let idx = start; idx < end; idx++) {
+      const ch = currentlyDisplayedChannels[idx];
+      const chKey = ch.id || ch.handle || '';
+      const card = document.createElement('div');
+      card.className = 'channel-card';
+      card.setAttribute('data-card-index', String(idx));
+      card.setAttribute('data-channel-key', chKey);
+      card.innerHTML = buildChannelCardHtml(ch, defaultAvatar, currentGridRenderMode, currentGridHasOtherFolders);
+      renderedCheckboxesByIndex[idx] = card.querySelector('.channel-card-checkbox');
+      fragment.appendChild(card);
+    }
+
+    renderedCount = end;
+    channelsGridEl.appendChild(fragment);
+
+    if (total > renderedCount) {
+      const remaining = total - renderedCount;
+      const sentinel = document.createElement('div');
+      sentinel.id = 'channels-load-more-sentinel';
+      sentinel.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 16px; color: var(--text-secondary); font-size: 13px;';
+      sentinel.innerHTML = `
+        <button type="button" class="btn btn-secondary" id="btn-load-more-channels">
+          載入更多頻道（尚餘 ${remaining} 個）
+        </button>
+      `;
+      channelsGridEl.appendChild(sentinel);
+
+      if (typeof IntersectionObserver === 'function') {
+        if (!channelsIntersectionObserver) {
+          const scrollRoot = channelsGridEl.closest('.channels-grid-container') || null;
+          channelsIntersectionObserver = new IntersectionObserver((entries) => {
+            if (renderSessionId !== currentRenderSessionId) {
+              disconnectChannelsObserver();
+              return;
+            }
+            if (entries.some(entry => entry.isIntersecting)) {
+              appendNextChannelBatch(currentRenderSessionId);
+            }
+          }, { root: scrollRoot, rootMargin: '250px' });
+        }
+        channelsIntersectionObserver.observe(sentinel);
+      }
+    } else {
+      disconnectChannelsObserver();
+    }
+  }
+
   let lastActiveFolderId = null;
 
   function renderActiveFolderChannels(searchQuery = '') {
     setupBulkActionBarListeners();
+    setupChannelsGridDelegation();
+    disconnectChannelsObserver();
+    currentRenderSessionId++;
+    renderedCount = 0;
+    renderedCheckboxesByIndex = [];
+
+    const totalLocalChannels = Object.keys(allChannels || {}).length;
 
     if (lastActiveFolderId !== activeFolderId) {
       selectedChannelKeys.clear();
@@ -541,74 +805,59 @@ document.addEventListener('DOMContentLoaded', async () => {
       currentlyDisplayedChannels = displayed;
       channelsGridEl.innerHTML = '';
       if (displayed.length === 0) {
-        channelsGridEl.innerHTML = `
-          <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: #4caf50; font-size: 15px;">
-            🎉 太棒了！所有頻道都已經被妥善分組，沒有未分類頻道。
-          </div>
-        `;
+        currentGridRenderMode = 'none';
+        currentActiveFolderObj = null;
+        currentGridOptionsHtml = '';
+        currentGridHasOtherFolders = false;
+        if (query) {
+          channelsGridEl.innerHTML = `
+            <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: var(--text-secondary); font-size: 14px;">
+              找不到符合「${escapeHtml(query)}」的未分類頻道
+            </div>
+          `;
+        } else if (totalLocalChannels === 0) {
+          channelsGridEl.innerHTML = `
+            <div style="grid-column: 1 / -1; text-align: center; padding: 48px 24px; background: rgba(255,255,255,0.03); border: 1px dashed var(--border); border-radius: 12px; margin: 12px 0;">
+              <div style="font-size: 32px; margin-bottom: 10px;">📭</div>
+              <div style="font-size: 16px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px;">尚未同步任何 YouTube 訂閱頻道</div>
+              <div style="font-size: 13px; color: var(--text-secondary); max-width: 520px; margin: 0 auto 14px; line-height: 1.5;">
+                點擊下方按鈕立即從目前登入的 YouTube 帳號擷取所有訂閱頻道，並依關鍵字自動歸入分組。
+              </div>
+              ${lastSyncDiagnostic ? `<div style="font-size: 12.5px; color: #ff8a80; background: rgba(255, 77, 79, 0.1); border: 1px solid rgba(255, 77, 79, 0.25); border-radius: 8px; padding: 10px 14px; max-width: 520px; margin: 0 auto 16px; line-height: 1.5;">${escapeHtml(lastSyncDiagnostic)}</div>` : ''}
+              <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+                <button type="button" class="btn btn-primary" id="btn-empty-sync-subs" ${isSyncingSubscriptions ? 'disabled' : ''}>${isSyncingSubscriptions ? '⏳ 同步中...' : '🔄 立即同步 YouTube 訂閱'}</button>
+                <a class="btn btn-secondary" href="https://www.youtube.com/feed/channels" target="_blank" rel="noopener noreferrer">前往 YouTube 訂閱清單</a>
+              </div>
+            </div>
+          `;
+          const emptySyncBtn = document.getElementById('btn-empty-sync-subs');
+          if (emptySyncBtn) {
+            emptySyncBtn.addEventListener('click', () => {
+              syncYouTubeSubscriptions({ isAutoFirstSync: false });
+            });
+          }
+        } else {
+          channelsGridEl.innerHTML = `
+            <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: #4caf50; font-size: 15px;">
+              🎉 太棒了！所有頻道都已經被妥善分組，沒有未分類頻道。
+            </div>
+          `;
+        }
         updateBulkActionBar([]);
         return;
       }
 
       updateBulkActionBar(displayed);
 
-      const fragment = document.createDocumentFragment();
-      const defaultAvatar = DEFAULT_AVATAR;
+      currentGridRenderMode = 'uncategorized';
+      currentActiveFolderObj = null;
+      currentGridHasOtherFolders = false;
       // Hoist folder option list HTML outside channel loop: O(F) once instead of O(N * F)
-      const folderOptionsHtml = allFolders
+      currentGridOptionsHtml = allFolders
         .map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`)
         .join('');
 
-      displayed.forEach((ch, idx) => {
-        const card = document.createElement('div');
-        card.className = 'channel-card';
-        const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
-        const chKey = ch.id || ch.handle;
-        const chUrl = ch.handle ? `https://www.youtube.com/${ch.handle}` : `https://www.youtube.com/channel/${ch.id}`;
-
-        card.innerHTML = `
-          <input type="checkbox" class="channel-card-checkbox" data-channel-key="${escapeHtml(chKey)}" ${selectedChannelKeys.has(chKey) ? 'checked' : ''} style="cursor: pointer; margin-right: 2px;" />
-          <img class="channel-card-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" alt="" />
-          <div class="channel-card-info">
-            <a class="channel-card-title" href="${sanitizeUrl(chUrl)}" target="_blank" title="在 YouTube 開啟此頻道">${escapeHtml(ch.name || ch.handle || ch.id)}</a>
-            <div class="channel-card-handle">${escapeHtml(ch.handle || ch.id)}</div>
-          </div>
-          <div class="channel-card-actions">
-            <select class="select-folder-assign input-text" style="padding: 4px 8px; font-size: 12px; width: 140px;">
-              <option value="">＋指派分組...</option>
-              ${folderOptionsHtml}
-            </select>
-          </div>
-        `;
-
-        const chk = card.querySelector('.channel-card-checkbox');
-        if (chk) {
-          chk.onclick = (e) => {
-            e.stopPropagation();
-            handleChannelSelection(idx, chk.checked, e.shiftKey);
-          };
-        }
-
-        card.onclick = (e) => {
-          if (e.target.closest('a, button, select, input')) return;
-          const isNowChecked = !selectedChannelKeys.has(chKey);
-          if (chk) chk.checked = isNowChecked;
-          handleChannelSelection(idx, isNowChecked, e.shiftKey);
-        };
-
-        card.querySelector('.select-folder-assign').onchange = async (e) => {
-          const targetFolderId = e.target.value;
-          if (targetFolderId) {
-            await YTFolderStorage.addChannelToFolder(targetFolderId, ch);
-            const targetFolder = allFolders.find(f => f.id === targetFolderId);
-            showToast(`已將「${ch.name || ch.handle || ch.id}」指派至「${targetFolder?.name || '分組'}」`);
-            await loadData();
-          }
-        };
-
-        fragment.appendChild(card);
-      });
-      channelsGridEl.appendChild(fragment);
+      appendNextChannelBatch(currentRenderSessionId);
       return;
     }
 
@@ -628,6 +877,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           請在左側點選或建立一個分組
         </div>
       `;
+      currentGridRenderMode = 'none';
+      currentActiveFolderObj = null;
+      currentGridOptionsHtml = '';
+      currentGridHasOtherFolders = false;
       updateBulkActionBar([]);
       return;
     }
@@ -637,37 +890,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     headerFolderDesc.textContent = folder.description || `包含 ${folder.channels ? folder.channels.length : 0} 個頻道`;
 
     const channelIds = folder.channels || [];
-    let channelLookupByToken = null;
-    const getChannelLookupByToken = () => {
-      if (channelLookupByToken) return channelLookupByToken;
-      channelLookupByToken = new Map();
-      for (const [k, c] of Object.entries(allChannels)) {
-        if (!c || typeof c !== 'object') continue;
-        if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
-          channelLookupByToken.set(String(k).trim().toLowerCase(), c);
-        }
-        if (c.id) {
-          channelLookupByToken.set(String(c.id).trim().toLowerCase(), c);
-        }
-        if (c.handle) {
-          const nh = String(c.handle).trim().toLowerCase().replace(/^@/, '');
-          if (nh) {
-            channelLookupByToken.set(nh, c);
-            channelLookupByToken.set('@' + nh, c);
-          }
-        }
-      }
-      return channelLookupByToken;
-    };
-
     let displayedChannels = channelIds.map(id => {
-      if (allChannels[id]) return allChannels[id];
+      if (Object.prototype.hasOwnProperty.call(allChannels, id)) return allChannels[id];
       const idStr = String(id || '').trim();
       if (!idStr) return { id, name: id, handle: '', avatarUrl: '' };
-      const lookup = getChannelLookupByToken();
       const idLower = idStr.toLowerCase();
       const normH = idLower.replace(/^@/, '');
-      return lookup.get(idLower) || (normH ? lookup.get(normH) : null) || { id, name: id, handle: '', avatarUrl: '' };
+      return cachedChannelLookupByToken.get(idLower) || (normH ? cachedChannelLookupByToken.get(normH) : null) || { id, name: id, handle: '', avatarUrl: '' };
     });
 
     const query = searchQuery.trim().toLowerCase();
@@ -683,89 +912,53 @@ document.addEventListener('DOMContentLoaded', async () => {
     channelsGridEl.innerHTML = '';
 
     if (displayedChannels.length === 0) {
-      channelsGridEl.innerHTML = `
-        <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: var(--text-secondary);">
-          ${query ? `找不到符合「${escapeHtml(query)}」的頻道` : '此分組目前尚無頻道，可在上方輸入 handle (@handle) 或 ID 加入！'}
-        </div>
-      `;
+      currentGridRenderMode = 'none';
+      currentActiveFolderObj = null;
+      currentGridOptionsHtml = '';
+      currentGridHasOtherFolders = false;
+      if (query) {
+        channelsGridEl.innerHTML = `
+          <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: var(--text-secondary);">
+            找不到符合「${escapeHtml(query)}」的頻道
+          </div>
+        `;
+      } else if (totalLocalChannels === 0) {
+        channelsGridEl.innerHTML = `
+          <div style="grid-column: 1 / -1; text-align: center; padding: 48px 24px; color: var(--text-secondary);">
+            <div style="margin-bottom: 12px;">尚未同步任何 YouTube 訂閱頻道，您可以先同步所有訂閱頻道或手動在上方輸入 handle 加入！</div>
+            ${lastSyncDiagnostic ? `<div style="font-size: 12.5px; color: #ff8a80; max-width: 500px; margin: 0 auto 14px; line-height: 1.5;">${escapeHtml(lastSyncDiagnostic)}</div>` : ''}
+            <button type="button" class="btn btn-primary" id="btn-folder-empty-sync-subs" ${isSyncingSubscriptions ? 'disabled' : ''}>${isSyncingSubscriptions ? '⏳ 同步中...' : '🔄 立即同步 YouTube 訂閱'}</button>
+          </div>
+        `;
+        const folderEmptySyncBtn = document.getElementById('btn-folder-empty-sync-subs');
+        if (folderEmptySyncBtn) {
+          folderEmptySyncBtn.addEventListener('click', () => {
+            syncYouTubeSubscriptions({ isAutoFirstSync: false });
+          });
+        }
+      } else {
+        channelsGridEl.innerHTML = `
+          <div style="grid-column: 1 / -1; text-align: center; padding: 60px 0; color: var(--text-secondary);">
+            此分組目前尚無頻道，可在上方輸入 handle (@handle) 或 ID 加入！
+          </div>
+        `;
+      }
       updateBulkActionBar([]);
       return;
     }
 
     updateBulkActionBar(displayedChannels);
 
-    const fragment = document.createDocumentFragment();
-    const defaultAvatar = DEFAULT_AVATAR;
+    currentGridRenderMode = 'folder';
+    currentActiveFolderObj = folder;
     // Hoist move option list HTML outside channel loop: O(F) once instead of O(C * F)
     const otherFolders = allFolders.filter(f => f.id !== folder.id);
-    const hasOtherFolders = otherFolders.length > 0;
-    const moveOptionsHtml = hasOtherFolders
+    currentGridHasOtherFolders = otherFolders.length > 0;
+    currentGridOptionsHtml = currentGridHasOtherFolders
       ? otherFolders.map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`).join('')
       : '';
 
-    displayedChannels.forEach((ch, idx) => {
-      const card = document.createElement('div');
-      card.className = 'channel-card';
-      const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
-      const chKey = ch.id || ch.handle;
-      const chUrl = ch.handle ? `https://www.youtube.com/${ch.handle}` : `https://www.youtube.com/channel/${ch.id}`;
-
-      card.innerHTML = `
-        <input type="checkbox" class="channel-card-checkbox" data-channel-key="${escapeHtml(chKey)}" ${selectedChannelKeys.has(chKey) ? 'checked' : ''} style="cursor: pointer; margin-right: 2px;" />
-        <img class="channel-card-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" alt="" />
-        <div class="channel-card-info">
-          <a class="channel-card-title" href="${sanitizeUrl(chUrl)}" target="_blank" title="在 YouTube 開啟此頻道">${escapeHtml(ch.name || ch.handle || ch.id)}</a>
-          <div class="channel-card-handle">${escapeHtml(ch.handle || ch.id)}</div>
-        </div>
-        <div class="channel-card-actions" style="display: flex; align-items: center; gap: 6px;">
-          ${hasOtherFolders ? `
-            <select class="select-folder-move input-text" style="padding: 4px 6px; font-size: 11.5px; width: 110px;" title="移動至其他分組">
-              <option value="">移至分組...</option>
-              ${moveOptionsHtml}
-            </select>
-          ` : ''}
-          <button class="btn-icon-sm btn-remove-channel" title="自此分組移除">✕</button>
-        </div>
-      `;
-
-      const chk = card.querySelector('.channel-card-checkbox');
-      if (chk) {
-        chk.onclick = (e) => {
-          e.stopPropagation();
-          handleChannelSelection(idx, chk.checked, e.shiftKey);
-        };
-      }
-
-      card.onclick = (e) => {
-        if (e.target.closest('a, button, select, input')) return;
-        const isNowChecked = !selectedChannelKeys.has(chKey);
-        if (chk) chk.checked = isNowChecked;
-        handleChannelSelection(idx, isNowChecked, e.shiftKey);
-      };
-
-      const moveSelect = card.querySelector('.select-folder-move');
-      if (moveSelect) {
-        moveSelect.onchange = async (e) => {
-          const targetFolderId = e.target.value;
-          if (targetFolderId) {
-            const targetFolder = allFolders.find(f => f.id === targetFolderId);
-            await YTFolderStorage.batchMoveChannels(folder.id, targetFolderId, [ch.id || ch.handle]);
-            showToast(`已將「${ch.name || ch.handle || ch.id}」移至「${targetFolder?.name || '分組'}」`);
-            await loadData();
-          }
-        };
-      }
-
-      card.querySelector('.btn-remove-channel').onclick = async (e) => {
-        e.stopPropagation();
-        await YTFolderStorage.removeChannelFromFolder(folder.id, ch.id);
-        showToast(`已自「${folder.name}」移除「${ch.name || ch.handle || ch.id}」`);
-        await loadData();
-      };
-
-      fragment.appendChild(card);
-    });
-    channelsGridEl.appendChild(fragment);
+    appendNextChannelBatch(currentRenderSessionId);
   }
 
   // ---------------------------------------------------------------------------
@@ -846,14 +1039,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let { id, handle } = parsed;
 
-    // Cross-reference with existing channels dictionary
+    // Cross-reference with existing channels dictionary (O(1) cached lookup)
     const normH = handle ? handle.replace(/^@/, '').toLowerCase() : '';
     const normId = id ? id.toLowerCase() : '';
 
-    const existingCh = Object.values(allChannels).find(c =>
-      (normId && c.id && c.id.toLowerCase() === normId) ||
-      (normH && c.handle && c.handle.replace(/^@/, '').toLowerCase() === normH)
-    );
+    const existingCh = (normId ? cachedChannelLookupByToken.get(normId) : null) ||
+      (normH ? cachedChannelLookupByToken.get(normH) : null) ||
+      null;
 
     let channelName = existingCh?.name || handle || id;
     let avatarUrl = existingCh?.avatarUrl || '';
@@ -900,7 +1092,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   btnAddChannelSubmit.onclick = handleAddChannel;
   inputAddChannelHandle.onkeydown = (e) => {
-    if (e.key === 'Enter') handleAddChannel();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.isComposing || e.keyCode === 229) return;
+      handleAddChannel();
+    }
   };
 
   if (inputSearchFolders) {
@@ -915,8 +1111,85 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 120));
   }
 
+  async function syncYouTubeSubscriptions({ isAutoFirstSync = false } = {}) {
+    if (isSyncingSubscriptions) return;
+    isSyncingSubscriptions = true;
+    const originalBtnHtml = btnSyncSubscriptions ? btnSyncSubscriptions.innerHTML : '';
+    if (btnSyncSubscriptions) {
+      btnSyncSubscriptions.disabled = true;
+      btnSyncSubscriptions.innerHTML = '<span>⏳</span><span>同步中...</span>';
+    }
+    const emptySyncBtn = document.getElementById('btn-empty-sync-subs');
+    if (emptySyncBtn) {
+      emptySyncBtn.disabled = true;
+      emptySyncBtn.textContent = '⏳ 同步中...';
+    }
+    const folderEmptySyncBtn = document.getElementById('btn-folder-empty-sync-subs');
+    if (folderEmptySyncBtn) {
+      folderEmptySyncBtn.disabled = true;
+      folderEmptySyncBtn.textContent = '⏳ 同步中...';
+    }
+
+    try {
+      await YTFolderStorage.seedDefaultFolderKeywordsIfEmpty?.();
+      const subsData = await YTSubscriptionService.fetchSubscribedChannels(true);
+      const liveList = Array.isArray(subsData?.channelsList) ? subsData.channelsList : [];
+
+      if (!subsData || !subsData.isLoggedIn || liveList.length === 0) {
+        if (!subsData || !subsData.isLoggedIn) {
+          lastSyncDiagnostic = subsData?.diagnosticHint || subsData?.fetchError || '無法取得 YouTube 登入狀態，請先在 Chrome 開啟 YouTube 並登入您的帳號後重試。';
+        } else {
+          lastSyncDiagnostic = subsData?.diagnosticHint || subsData?.fetchError || '未能從目前 YouTube 帳號讀取到已訂閱頻道，請確認切換的帳號或開啟訂閱清單頁面後再試。';
+        }
+        showToast(lastSyncDiagnostic, 'error', 5000);
+        renderActiveFolderChannels(inputSearchChannels ? inputSearchChannels.value : '');
+        return;
+      }
+
+      lastSyncDiagnostic = '';
+      const enrichRes = await YTFolderStorage.enrichChannelsMetadata(liveList, { onlyUncategorized: true });
+      await loadData({ skipRender: true });
+
+      const activeFolderChannelCount = allFolders.find(f => f.id === activeFolderId)?.channels?.length || 0;
+      if (uncategorizedChannels.length > 0 && (isAutoFirstSync || activeFolderId === '__uncategorized__' || activeFolderChannelCount === 0)) {
+        activeFolderId = '__uncategorized__';
+      }
+      renderFolders(inputSearchFolders ? inputSearchFolders.value : '');
+      renderActiveFolderChannels(inputSearchChannels ? inputSearchChannels.value : '');
+
+      const newCount = enrichRes?.newChannelsCount ?? 0;
+      const autoCatCount = enrichRes?.autoCategorizedCount ?? 0;
+      const uncatCount = uncategorizedChannels.length;
+      let summary = `✅ 同步完成！共掃描 ${liveList.length} 個訂閱頻道（新增 ${newCount} 個、自動歸類 ${autoCatCount} 個、未分類 ${uncatCount} 個）`;
+      if (subsData.isComplete === false) {
+        summary += ' ⚠️ 部分分頁載入未完整，建議稍後再同步一次。';
+      }
+      showToast(summary, subsData.isComplete === false ? 'info' : 'success', 4500);
+    } catch (err) {
+      lastSyncDiagnostic = err?.message || '同步過程發生未預期錯誤';
+      showToast(`❌ 同步訂閱失敗：${lastSyncDiagnostic}`, 'error', 5000);
+      renderActiveFolderChannels(inputSearchChannels ? inputSearchChannels.value : '');
+    } finally {
+      isSyncingSubscriptions = false;
+      if (btnSyncSubscriptions) {
+        btnSyncSubscriptions.disabled = false;
+        btnSyncSubscriptions.innerHTML = originalBtnHtml;
+      }
+    }
+  }
+
+  if (btnSyncSubscriptions) {
+    btnSyncSubscriptions.addEventListener('click', () => {
+      syncYouTubeSubscriptions({ isAutoFirstSync: false });
+    });
+  }
+
   if (btnAutoCategorize) {
     btnAutoCategorize.addEventListener('click', async () => {
+      if (Object.keys(allChannels || {}).length === 0) {
+        showToast('ℹ️ 目前尚未同步任何頻道，請先點擊上方「🔄 同步 YouTube 訂閱」！', 'info', 3500);
+        return;
+      }
       btnAutoCategorize.disabled = true;
       try {
         const res = await YTFolderStorage.runAutoCategorization({ includeCategorized: false });
@@ -1196,7 +1469,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 1. Enrich existing channels' avatars and names with live data
     if (subsData.channelsList && subsData.channelsList.length > 0) {
       try {
-        const enriched = await YTFolderStorage.enrichChannelsMetadata(subsData.channelsList);
+        const enriched = await YTFolderStorage.enrichChannelsMetadata(subsData.channelsList, { onlyUncategorized: true });
         if (enriched.updatedCount > 0) {
           await loadData();
         }
@@ -1688,4 +1961,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Initial Load
   await loadData();
+  if (Object.keys(allChannels || {}).length === 0) {
+    await syncYouTubeSubscriptions({ isAutoFirstSync: true });
+  }
 });

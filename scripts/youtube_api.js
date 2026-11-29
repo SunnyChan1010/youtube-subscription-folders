@@ -5,10 +5,47 @@
  */
 
 const YTSubscriptionService = (() => {
+  const MAX_RESOLVED_CACHE_SIZE = 4000;
+  const SHARED_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   let cachedSession = null;
   let cachedSubscribedChannels = null;
   let lastSubscribedFetchTime = 0;
   const resolvedChannelCache = new Map();
+
+  /**
+   * Stores a resolved channel entry in memory with FIFO eviction at MAX_RESOLVED_CACHE_SIZE.
+   */
+  function setResolvedChannelCache(key, val) {
+    if (!key) return;
+    if (!resolvedChannelCache.has(key) && resolvedChannelCache.size >= MAX_RESOLVED_CACHE_SIZE) {
+      const oldestKey = resolvedChannelCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        resolvedChannelCache.delete(oldestKey);
+      }
+    }
+    resolvedChannelCache.set(key, val);
+  }
+
+  function cacheResolvedChannelKeys(channel, cacheKey, normHandleKey, includeCanonicalId = false) {
+    setResolvedChannelCache(cacheKey, channel);
+    if (normHandleKey) setResolvedChannelCache(normHandleKey, channel);
+    if (includeCanonicalId && channel && channel.id) {
+      setResolvedChannelCache(channel.id.toLowerCase(), channel);
+    }
+  }
+
+  function cacheSubscribedChannelsList(channelsList) {
+    for (const ch of channelsList) {
+      if (ch && /^UC[a-zA-Z0-9_-]{22}$/.test(ch.id || '')) {
+        setResolvedChannelCache(ch.id.toLowerCase(), ch);
+        if (ch.handle) {
+          const hLower = ch.handle.toLowerCase();
+          setResolvedChannelCache(hLower, ch);
+          setResolvedChannelCache(hLower.replace(/^@/, ''), ch);
+        }
+      }
+    }
+  }
 
   function clearSessionCache() {
     cachedSession = null;
@@ -71,29 +108,22 @@ const YTSubscriptionService = (() => {
   }
 
   /**
-   * Generates SAPISIDHASH authorization header value for YouTube InnerTube API.
-   * Format: SAPISIDHASH <timestamp>_<sha1(timestamp + " " + sapisid + " " + origin)>
+   * Computes lowercase SHA-1 hex digest for SAPISID authorization schemes.
    */
-  async function getSapisidHash(sapisid, origin = 'https://www.youtube.com') {
-    if (!sapisid) return '';
-    const timestamp = Math.floor(Date.now() / 1000);
-    const textToHash = `${timestamp} ${sapisid} ${origin}`;
-
+  async function computeSha1Hex(textToHash) {
     if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const encoder = new TextEncoder();
+      const encoder = SHARED_TEXT_ENCODER || new TextEncoder();
       const data = encoder.encode(textToHash);
       const hashBuffer = await crypto.subtle.digest('SHA-1', data);
       const hashArray = Array.from(new Uint8Array(hashBuffer));
-      const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-      return `SAPISIDHASH ${timestamp}_${hashHex}`;
+      return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
     }
 
     // Fallback if crypto.subtle is unavailable (Node.js test environment)
     if (typeof require !== 'undefined') {
       try {
         const cryptoMod = require('crypto');
-        const hashHex = cryptoMod.createHash('sha1').update(textToHash).digest('hex');
-        return `SAPISIDHASH ${timestamp}_${hashHex}`;
+        return cryptoMod.createHash('sha1').update(textToHash).digest('hex');
       } catch (e) {}
     }
 
@@ -101,34 +131,181 @@ const YTSubscriptionService = (() => {
   }
 
   /**
-   * Retrieves SAPISID cookie from YouTube
+   * Generates SAPISIDHASH authorization header value for YouTube InnerTube API.
+   * Format: SAPISIDHASH <timestamp>_<sha1(timestamp + " " + sapisid + " " + origin)>
    */
-  async function getSapisidCookie() {
-    // 1. If running in document/page context
-    if (typeof document !== 'undefined' && document.cookie) {
-      const match = document.cookie.match(/(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|__Secure-1PAPISID)=([^;]+)/);
-      if (match) return match[1];
+  async function getSapisidHash(sapisid, origin = 'https://www.youtube.com') {
+    if (!sapisid) return '';
+    const timestamp = Math.floor(Date.now() / 1000);
+    const hashHex = await computeSha1Hex(`${timestamp} ${sapisid} ${origin}`);
+    return hashHex ? `SAPISIDHASH ${timestamp}_${hashHex}` : '';
+  }
+
+  /**
+   * Generates combined Authorization header using all available SAPISID cookie schemes
+   * (SAPISIDHASH, SAPISID1PHASH, SAPISID3PHASH), falling back to getSapisidHash().
+   */
+  async function getAuthHeader(cookiesOrSession, origin = 'https://www.youtube.com') {
+    if (!cookiesOrSession) return '';
+    if (typeof cookiesOrSession === 'string') {
+      return await getSapisidHash(cookiesOrSession, origin);
     }
 
-    // 2. If running in extension background/options context with chrome.cookies
-    if (typeof chrome !== 'undefined' && chrome.cookies) {
-      try {
-        let cookie = await chrome.cookies.get({ url: 'https://www.youtube.com', name: 'SAPISID' });
-        if (!cookie) {
-          cookie = await chrome.cookies.get({ url: 'https://www.youtube.com', name: '__Secure-3PAPISID' });
-        }
-        if (!cookie) {
-          cookie = await chrome.cookies.get({ url: 'https://www.youtube.com', name: '__Secure-1PAPISID' });
-        }
-        if (cookie && cookie.value) {
-          return cookie.value;
-        }
-      } catch (err) {
-        console.warn('[YTSubscriptionService] chrome.cookies.get error:', err);
+    const cookieBag = (cookiesOrSession.cookies && typeof cookiesOrSession.cookies === 'object')
+      ? cookiesOrSession.cookies
+      : cookiesOrSession;
+
+    const sapisid = cookieBag.sapisid || null;
+    const sapisid1p = cookieBag.sapisid1p || null;
+    const sapisid3p = cookieBag.sapisid3p || null;
+
+    if (!sapisid && !sapisid1p && !sapisid3p) {
+      if (cookiesOrSession.sapisid) {
+        return await getSapisidHash(cookiesOrSession.sapisid, origin);
+      }
+      return '';
+    }
+
+    if (sapisid && !sapisid1p && !sapisid3p) {
+      return await getSapisidHash(sapisid, origin);
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const activeSchemes = [];
+    if (sapisid) activeSchemes.push(['SAPISIDHASH', sapisid]);
+    if (sapisid1p) activeSchemes.push(['SAPISID1PHASH', sapisid1p]);
+    if (sapisid3p) activeSchemes.push(['SAPISID3PHASH', sapisid3p]);
+
+    const hashedParts = await Promise.all(
+      activeSchemes.map(async ([scheme, val]) => {
+        const hashHex = await computeSha1Hex(`${timestamp} ${val} ${origin}`);
+        return hashHex ? `${scheme} ${timestamp}_${hashHex}` : '';
+      })
+    );
+
+    const parts = hashedParts.filter(Boolean);
+    if (parts.length > 0) {
+      return parts.join(' ');
+    }
+    return await getSapisidHash(sapisid || sapisid3p || sapisid1p, origin);
+  }
+
+  /**
+   * Retrieves SAPISID, __Secure-1PAPISID, and __Secure-3PAPISID cookies from YouTube.
+   */
+  async function getSapisidCookies() {
+    const result = { sapisid: null, sapisid1p: null, sapisid3p: null };
+
+    // 1. If running in document/page context
+    if (typeof document !== 'undefined' && document.cookie) {
+      const m0 = document.cookie.match(/(?:^|;\s*)SAPISID=([^;]+)/);
+      const m1 = document.cookie.match(/(?:^|;\s*)__Secure-1PAPISID=([^;]+)/);
+      const m3 = document.cookie.match(/(?:^|;\s*)__Secure-3PAPISID=([^;]+)/);
+      if (m0 && m0[1]) result.sapisid = m0[1];
+      if (m1 && m1[1]) result.sapisid1p = m1[1];
+      if (m3 && m3[1]) result.sapisid3p = m3[1];
+      if (result.sapisid || result.sapisid1p || result.sapisid3p) {
+        return result;
       }
     }
 
-    return null;
+    // 2. If running in extension background/options context with chrome.cookies
+    if (typeof chrome !== 'undefined' && chrome.cookies && typeof chrome.cookies.get === 'function') {
+      const readCookie = async (name) => {
+        try {
+          const c = await chrome.cookies.get({ url: 'https://www.youtube.com', name });
+          return c && c.value ? c.value : null;
+        } catch (err) {
+          console.warn('[YTSubscriptionService] chrome.cookies.get error:', err);
+          return null;
+        }
+      };
+      const [v0, v1, v3] = await Promise.all([
+        readCookie('SAPISID'),
+        readCookie('__Secure-1PAPISID'),
+        readCookie('__Secure-3PAPISID')
+      ]);
+      if (v0) result.sapisid = v0;
+      if (v1) result.sapisid1p = v1;
+      if (v3) result.sapisid3p = v3;
+    }
+
+    return result;
+  }
+
+  /**
+   * Retrieves primary SAPISID cookie from YouTube
+   */
+  async function getSapisidCookie() {
+    const cookies = await getSapisidCookies();
+    return cookies.sapisid || cookies.sapisid3p || cookies.sapisid1p || null;
+  }
+
+  /**
+   * Extracts YouTube InnerTube config fields from inline script/HTML text into accumulator `acc`.
+   */
+  function extractYtConfigFromText(txt, acc = {}) {
+    if (!txt || typeof txt !== 'string') return acc;
+    if (!txt.includes('INNERTUBE_') &&
+        !txt.includes('VISITOR_DATA') &&
+        !txt.includes('SESSION_INDEX') &&
+        !txt.includes('DELEGATED_SESSION_ID') &&
+        !txt.includes('LOGGED_IN') &&
+        !txt.includes('clientVersion')) {
+      return acc;
+    }
+
+    if (!acc.apiKey) {
+      const kMatch = txt.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
+      if (kMatch && kMatch[1]) acc.apiKey = kMatch[1];
+    }
+
+    const vMatch = txt.match(/"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/);
+    if (vMatch && vMatch[1]) {
+      acc.clientVersion = vMatch[1];
+    } else if (!acc.clientVersion) {
+      const cvMatch = txt.match(/"clientVersion"\s*:\s*"([^"]+)"/);
+      if (cvMatch && cvMatch[1]) acc.clientVersion = cvMatch[1];
+    }
+
+    if (!acc.visitorData) {
+      const visMatch = txt.match(/"VISITOR_DATA"\s*:\s*"([^"]+)"/);
+      if (visMatch && visMatch[1]) acc.visitorData = visMatch[1];
+    }
+
+    if (!acc.sessionIndex) {
+      const idxMatch = txt.match(/"SESSION_INDEX"\s*:\s*"?(\d+)"?/);
+      if (idxMatch && idxMatch[1]) acc.sessionIndex = idxMatch[1];
+    }
+
+    if (!acc.delegatedSessionId) {
+      const pageIdMatch = txt.match(/"DELEGATED_SESSION_ID"\s*:\s*"([^"]+)"/);
+      if (pageIdMatch && pageIdMatch[1]) acc.delegatedSessionId = pageIdMatch[1];
+    }
+
+    if (acc.loggedIn === undefined || acc.loggedIn === null) {
+      const loggedMatch = txt.match(/"LOGGED_IN"\s*:\s*(true|false)/i);
+      if (loggedMatch && loggedMatch[1]) {
+        acc.loggedIn = loggedMatch[1].toLowerCase() === 'true';
+      }
+    }
+
+    return acc;
+  }
+
+  /**
+   * Sorts queried YouTube tabs so active and non-discarded tabs are prioritized first.
+   */
+  function sortYouTubeTabs(tabs) {
+    if (!Array.isArray(tabs)) return [];
+    return [...tabs].sort((a, b) => {
+      const aActive = a && a.active === true ? 1 : 0;
+      const bActive = b && b.active === true ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aNotDiscarded = a && !a.discarded ? 1 : 0;
+      const bNotDiscarded = b && !b.discarded ? 1 : 0;
+      return bNotDiscarded - aNotDiscarded;
+    });
   }
 
   /**
@@ -139,40 +316,35 @@ const YTSubscriptionService = (() => {
       return cachedSession;
     }
 
-    const sapisid = await getSapisidCookie();
-    let apiKey = '';
-    let clientVersion = '2.20260101.00.00';
-    let visitorData = '';
-    let sessionIndex = '0';
-    let delegatedSessionId = '';
+    const cookies = await getSapisidCookies();
+    const sapisid = cookies.sapisid || cookies.sapisid3p || cookies.sapisid1p || null;
+    const acc = {
+      apiKey: '',
+      clientVersion: '',
+      visitorData: '',
+      sessionIndex: '',
+      delegatedSessionId: '',
+      loggedIn: null
+    };
 
-    // Strategy 1: Extract from DOM scripts if running in document context
+    // Strategy 1: Extract from ALL DOM scripts if running in document context
     if (typeof document !== 'undefined') {
       try {
         const scripts = document.querySelectorAll('script');
         for (const s of scripts) {
-          const txt = s.textContent || '';
-          if (txt.includes('INNERTUBE_API_KEY')) {
-            const kMatch = txt.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-            if (kMatch && !apiKey) apiKey = kMatch[1];
-            const vMatch = txt.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/) || txt.match(/"clientVersion":"([^"]+)"/);
-            if (vMatch) clientVersion = vMatch[1];
-            const visMatch = txt.match(/"VISITOR_DATA":"([^"]+)"/);
-            if (visMatch && !visitorData) visitorData = visMatch[1];
-            const idxMatch = txt.match(/"SESSION_INDEX":"(\d+)"/);
-            if (idxMatch) sessionIndex = idxMatch[1];
-            const pageIdMatch = txt.match(/"DELEGATED_SESSION_ID":"([^"]+)"/);
-            if (pageIdMatch) delegatedSessionId = pageIdMatch[1];
+          extractYtConfigFromText(s.textContent || '', acc);
+          if (acc.apiKey && acc.clientVersion && acc.visitorData && acc.sessionIndex && acc.delegatedSessionId) {
             break;
           }
         }
       } catch (e) {}
     }
 
-    // Strategy 2: Ask open YouTube tabs via content script
-    if ((!apiKey || !visitorData) && typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
+    // Strategy 2: Ask open YouTube tabs via content script (prioritizing active, non-discarded tabs)
+    if ((!acc.apiKey || !acc.visitorData) && typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
       try {
-        const tabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
+        const rawTabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
+        const tabs = sortYouTubeTabs(rawTabs);
         for (const tab of tabs) {
           if (tab.id) {
             try {
@@ -185,11 +357,18 @@ const YTSubscriptionService = (() => {
                 });
               });
               if (res && res.apiKey) {
-                apiKey = res.apiKey;
-                if (res.clientVersion) clientVersion = res.clientVersion;
-                if (res.visitorData) visitorData = res.visitorData;
-                if (res.sessionIndex) sessionIndex = String(res.sessionIndex);
-                if (res.delegatedSessionId) delegatedSessionId = String(res.delegatedSessionId);
+                if (!acc.apiKey) acc.apiKey = res.apiKey;
+                if (res.clientVersion) acc.clientVersion = res.clientVersion;
+                if (!acc.visitorData && res.visitorData) acc.visitorData = res.visitorData;
+                if (!acc.sessionIndex && res.sessionIndex !== undefined && res.sessionIndex !== null && res.sessionIndex !== '') {
+                  acc.sessionIndex = String(res.sessionIndex);
+                }
+                if (!acc.delegatedSessionId && res.delegatedSessionId) {
+                  acc.delegatedSessionId = String(res.delegatedSessionId);
+                }
+                if ((acc.loggedIn === null || acc.loggedIn === undefined) && typeof res.loggedIn === 'boolean') {
+                  acc.loggedIn = res.loggedIn;
+                }
                 break;
               }
             } catch (e) {}
@@ -198,8 +377,8 @@ const YTSubscriptionService = (() => {
       } catch (e) {}
     }
 
-    // Strategy 3: Fetch YouTube homepage HTML to extract INNERTUBE_API_KEY if not yet found
-    if (!apiKey) {
+    // Strategy 3: Fetch YouTube homepage HTML to extract INNERTUBE_API_KEY & ytcfg if not yet found
+    if (!acc.apiKey) {
       try {
         const resp = await fetchWithTimeout('https://www.youtube.com/', {
           credentials: 'include',
@@ -207,39 +386,27 @@ const YTSubscriptionService = (() => {
         }, 10000);
         if (resp.ok) {
           const html = await resp.text();
-          const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-          if (keyMatch) apiKey = keyMatch[1];
-
-          const verMatch = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/) ||
-                           html.match(/"clientVersion":"([^"]+)"/);
-          if (verMatch) clientVersion = verMatch[1];
-
-          const visMatch = html.match(/"VISITOR_DATA":"([^"]+)"/);
-          if (visMatch) visitorData = visMatch[1];
-
-          const idxMatch = html.match(/"SESSION_INDEX":"(\d+)"/);
-          if (idxMatch) sessionIndex = idxMatch[1];
-
-          const pageIdMatch = html.match(/"DELEGATED_SESSION_ID":"([^"]+)"/);
-          if (pageIdMatch) delegatedSessionId = pageIdMatch[1];
+          extractYtConfigFromText(html, acc);
         }
       } catch (err) {
         console.warn('[YTSubscriptionService] Error scraping YouTube config:', err);
       }
     }
 
-    if (!apiKey) {
+    if (!acc.apiKey) {
       console.warn('[YTSubscriptionService] Unable to dynamically detect YouTube INNERTUBE_API_KEY from page or tabs.');
     }
 
     cachedSession = {
       sapisid,
-      apiKey,
-      clientVersion,
-      visitorData,
-      sessionIndex: sessionIndex || '0',
-      delegatedSessionId: delegatedSessionId || '',
-      isLoggedIn: Boolean(sapisid),
+      cookies,
+      apiKey: acc.apiKey || '',
+      clientVersion: acc.clientVersion || '2.20260101.00.00',
+      visitorData: acc.visitorData || '',
+      sessionIndex: acc.sessionIndex || '0',
+      delegatedSessionId: acc.delegatedSessionId || '',
+      loggedIn: acc.loggedIn,
+      isLoggedIn: Boolean(sapisid || acc.loggedIn === true),
       time: Date.now()
     };
 
@@ -319,8 +486,7 @@ const YTSubscriptionService = (() => {
         return (cId === cacheKey || (normHandleKey && cH === normHandleKey)) && /^UC[a-zA-Z0-9_-]{22}$/.test(c.id || '');
       });
       if (matchedLive) {
-        resolvedChannelCache.set(cacheKey, matchedLive);
-        if (normHandleKey) resolvedChannelCache.set(normHandleKey, matchedLive);
+        cacheResolvedChannelKeys(matchedLive, cacheKey, normHandleKey);
         return matchedLive;
       }
     }
@@ -333,8 +499,7 @@ const YTSubscriptionService = (() => {
         if (localChannels && typeof localChannels === 'object') {
           const direct = localChannels[clean] || localChannels[cacheKey] || localChannels[`@${normHandleKey}`];
           if (direct && /^UC[a-zA-Z0-9_-]{22}$/.test(direct.id || '')) {
-            resolvedChannelCache.set(cacheKey, direct);
-            if (normHandleKey) resolvedChannelCache.set(normHandleKey, direct);
+            cacheResolvedChannelKeys(direct, cacheKey, normHandleKey);
             return direct;
           }
           for (const ch of Object.values(localChannels)) {
@@ -342,8 +507,7 @@ const YTSubscriptionService = (() => {
             const chIdLower = ch.id.toLowerCase();
             const chHandleNorm = (ch.handle || '').toLowerCase().replace(/^@/, '');
             if (chIdLower === cacheKey || (normHandleKey && chHandleNorm === normHandleKey)) {
-              resolvedChannelCache.set(cacheKey, ch);
-              if (normHandleKey) resolvedChannelCache.set(normHandleKey, ch);
+              cacheResolvedChannelKeys(ch, cacheKey, normHandleKey);
               return ch;
             }
           }
@@ -412,97 +576,191 @@ const YTSubscriptionService = (() => {
     };
 
     if (/^UC[a-zA-Z0-9_-]{22}$/.test(result.id)) {
-      resolvedChannelCache.set(cacheKey, result);
-      if (normHandleKey) resolvedChannelCache.set(normHandleKey, result);
-      resolvedChannelCache.set(result.id.toLowerCase(), result);
+      cacheResolvedChannelKeys(result, cacheKey, normHandleKey, true);
     }
 
     return result;
   }
 
+  const SKIP_BROWSE_NOISE_KEYS = new Set([
+    'menu',
+    'subscribeButton',
+    'unsubscribeButton',
+    'trackingParams',
+    'loggingDirectives'
+  ]);
+
+  /**
+   * Extracts plain text from YouTube string, simpleText, content, or runs payloads.
+   */
+  function extractTextValue(val) {
+    if (!val) return '';
+    if (typeof val === 'string') return val.trim();
+    if (typeof val === 'object') {
+      if (typeof val.simpleText === 'string') return val.simpleText.trim();
+      if (typeof val.content === 'string') return val.content.trim();
+      if (Array.isArray(val.runs)) {
+        return val.runs.map(r => (r && typeof r.text === 'string' ? r.text : '')).join('').trim();
+      }
+    }
+    return '';
+  }
+
+  function extractBrowseIdFromEndpoint(ep) {
+    if (ep && typeof ep.browseId === 'string') {
+      const trimmed = ep.browseId.trim();
+      if (trimmed.startsWith('UC')) return trimmed;
+    }
+    return '';
+  }
+
+  function extractHandleFromEndpoint(ep) {
+    if (ep && typeof ep.canonicalBaseUrl === 'string') {
+      const hMatch = ep.canonicalBaseUrl.match(/\/(@[^\/\?]+)/);
+      if (hMatch) return hMatch[1].toLowerCase();
+    }
+    return '';
+  }
+
   /**
    * Recursively extracts channel IDs, handles, and channel details from YouTube browse API response
    */
-  function extractChannelsFromBrowseData(data, channelSet = new Set(), handleSet = new Set(), channelMap = new Map()) {
+  function extractChannelsFromBrowseData(data, channelSet = new Set(), handleSet = new Set(), channelMap = new Map(), state = null) {
     if (!data || typeof data !== 'object') return;
 
     if (Array.isArray(data)) {
-      for (const item of data) {
-        extractChannelsFromBrowseData(item, channelSet, handleSet, channelMap);
+      for (let i = 0; i < data.length; i++) {
+        extractChannelsFromBrowseData(data[i], channelSet, handleSet, channelMap, state);
       }
       return;
     }
 
-    let foundId = '';
-    if (data.channelId && typeof data.channelId === 'string' && data.channelId.startsWith('UC')) {
-      foundId = data.channelId.trim();
-    } else if (data.navigationEndpoint?.browseEndpoint?.browseId &&
-        typeof data.navigationEndpoint.browseEndpoint.browseId === 'string' &&
-        data.navigationEndpoint.browseEndpoint.browseId.startsWith('UC')) {
-      foundId = data.navigationEndpoint.browseEndpoint.browseId.trim();
+    if (state && !state.continuationToken) {
+      const cmdToken = data.continuationCommand?.token;
+      if (typeof cmdToken === 'string' && cmdToken) {
+        state.continuationToken = cmdToken;
+      } else {
+        const nextToken = data.nextContinuationData?.continuation;
+        if (typeof nextToken === 'string' && nextToken) {
+          state.continuationToken = nextToken;
+        }
+      }
     }
 
-    let foundHandle = '';
-    if (data.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl &&
-        typeof data.navigationEndpoint.browseEndpoint.canonicalBaseUrl === 'string') {
-      const url = data.navigationEndpoint.browseEndpoint.canonicalBaseUrl;
-      const hMatch = url.match(/\/(@[^\/\?]+)/);
+    const ep1 = data.navigationEndpoint?.browseEndpoint;
+    const ep2 = data.rendererContext?.commandContext?.onTap?.innertubeCommand?.browseEndpoint;
+    const ep3 = data.onTap?.innertubeCommand?.browseEndpoint;
+
+    let foundId = '';
+    if (typeof data.channelId === 'string') {
+      const trimmedId = data.channelId.trim();
+      if (trimmedId.startsWith('UC')) foundId = trimmedId;
+    }
+    if (!foundId) {
+      foundId =
+        extractBrowseIdFromEndpoint(ep1) ||
+        extractBrowseIdFromEndpoint(ep2) ||
+        extractBrowseIdFromEndpoint(ep3);
+    }
+
+    let foundHandle =
+      extractHandleFromEndpoint(ep1) ||
+      extractHandleFromEndpoint(ep2) ||
+      extractHandleFromEndpoint(ep3);
+
+    if (!foundHandle) {
+      const metadataRows =
+        data.metadata?.contentMetadataViewModel?.metadataRows ||
+        data.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows ||
+        null;
+      if (Array.isArray(metadataRows)) {
+        for (const row of metadataRows) {
+          const parts = Array.isArray(row?.metadataParts) ? row.metadataParts : null;
+          if (!parts) continue;
+          for (const part of parts) {
+            const txt = extractTextValue(part?.text || part);
+            const hMatch = txt.match(/^(@[^\s\/?#]+)$/);
+            if (hMatch) {
+              foundHandle = hMatch[1].toLowerCase();
+              break;
+            }
+          }
+          if (foundHandle) break;
+        }
+      }
+    }
+
+    if (!foundHandle && data.subscriberCountText) {
+      const subTxt = extractTextValue(data.subscriberCountText);
+      const hMatch = subTxt.match(/^(@[^\s\/?#]+)$/);
       if (hMatch) {
         foundHandle = hMatch[1].toLowerCase();
       }
     }
 
-    let foundName = '';
-    if (data.title) {
-      if (typeof data.title === 'string') {
-        foundName = data.title;
-      } else if (data.title.simpleText) {
-        foundName = data.title.simpleText;
-      } else if (Array.isArray(data.title.runs) && data.title.runs[0]?.text) {
-        foundName = data.title.runs.map(r => r.text).join('');
+    const foundName =
+      extractTextValue(data.title) ||
+      extractTextValue(data.metadata?.lockupMetadataViewModel?.title);
+
+    if (foundName || foundHandle || foundId) {
+      // Gate ONLY recording on system action titles; never prune container nodes (e.g. FEchannels tabRenderer)
+      const isSysAction =
+        (foundName ? checkSystemActionTitle(foundName) : false) ||
+        (foundHandle ? checkSystemActionTitle(foundHandle) : false) ||
+        (foundId ? checkSystemActionTitle(foundId) : false);
+
+      if (!isSysAction) {
+        if (foundId) channelSet.add(foundId);
+        if (foundHandle) {
+          handleSet.add(foundHandle);
+          handleSet.add(foundHandle.replace(/^@/, ''));
+        }
+
+        if (foundId && channelMap) {
+          const foundDescription = extractTextValue(data.descriptionSnippet);
+          const avatarSources =
+            (Array.isArray(data.thumbnail?.thumbnails) && data.thumbnail.thumbnails.length > 0 && data.thumbnail.thumbnails) ||
+            (Array.isArray(data.avatar?.thumbnails) && data.avatar.thumbnails.length > 0 && data.avatar.thumbnails) ||
+            (Array.isArray(data.contentImage?.decoratedAvatarViewModel?.avatar?.avatarViewModel?.image?.sources) &&
+              data.contentImage.decoratedAvatarViewModel.avatar.avatarViewModel.image.sources.length > 0 &&
+              data.contentImage.decoratedAvatarViewModel.avatar.avatarViewModel.image.sources) ||
+            (Array.isArray(data.avatarViewModel?.image?.sources) && data.avatarViewModel.image.sources.length > 0 && data.avatarViewModel.image.sources) ||
+            null;
+
+          const foundAvatar = avatarSources ? (avatarSources[avatarSources.length - 1]?.url || '') : '';
+          const normalizedHandle = foundHandle ? (foundHandle.startsWith('@') ? foundHandle : `@${foundHandle}`) : '';
+          const existing = channelMap.get(foundId);
+          if (!existing) {
+            const entry = {
+              id: foundId,
+              name: foundName || normalizedHandle || foundId,
+              handle: normalizedHandle,
+              avatarUrl: foundAvatar
+            };
+            if (foundDescription) {
+              entry.description = foundDescription;
+            }
+            channelMap.set(foundId, entry);
+          } else {
+            if ((!existing.name || existing.name === existing.id || existing.name === existing.handle) && foundName) {
+              existing.name = foundName;
+            }
+            if (!existing.handle && normalizedHandle) existing.handle = normalizedHandle;
+            if (!existing.avatarUrl && foundAvatar) existing.avatarUrl = foundAvatar;
+            if (!existing.description && foundDescription) existing.description = foundDescription;
+          }
+        }
       }
     }
 
-    // Skip any YouTube system action UI buttons (e.g. "Create post", "Upload video", "Settings")
-    if (checkSystemActionTitle(foundName) || checkSystemActionTitle(foundHandle) || checkSystemActionTitle(foundId)) {
-      return;
-    }
-
-    if (foundId) channelSet.add(foundId);
-    if (foundHandle) {
-      handleSet.add(foundHandle);
-      handleSet.add(foundHandle.replace(/^@/, ''));
-    }
-
-    let foundAvatar = '';
-    if (data.thumbnail?.thumbnails && Array.isArray(data.thumbnail.thumbnails) && data.thumbnail.thumbnails.length > 0) {
-      foundAvatar = data.thumbnail.thumbnails[data.thumbnail.thumbnails.length - 1].url || '';
-    } else if (data.avatar?.thumbnails && Array.isArray(data.avatar.thumbnails) && data.avatar.thumbnails.length > 0) {
-      foundAvatar = data.avatar.thumbnails[data.avatar.thumbnails.length - 1].url || '';
-    }
-
-    if (foundId && channelMap) {
-      const existing = channelMap.get(foundId);
-      if (!existing) {
-        channelMap.set(foundId, {
-          id: foundId,
-          name: foundName || foundHandle || foundId,
-          handle: foundHandle ? (foundHandle.startsWith('@') ? foundHandle : `@${foundHandle}`) : '',
-          avatarUrl: foundAvatar
-        });
-      } else {
-        if (!existing.name && foundName) existing.name = foundName;
-        if (!existing.handle && foundHandle) existing.handle = foundHandle.startsWith('@') ? foundHandle : `@${foundHandle}`;
-        if (!existing.avatarUrl && foundAvatar) existing.avatarUrl = foundAvatar;
-      }
-    }
-
-    for (const key of Object.keys(data)) {
-      if (key === 'topbar' || key === 'header' || key === 'masthead' || key === 'guide' || key === 'responseContext') {
+    for (const key in data) {
+      if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+      if (key === 'topbar' || key === 'header' || key === 'masthead' || key === 'guide' || key === 'responseContext' || SKIP_BROWSE_NOISE_KEYS.has(key)) {
         continue;
       }
-      if (typeof data[key] === 'object' && data[key] !== null) {
-        extractChannelsFromBrowseData(data[key], channelSet, handleSet, channelMap);
+      const child = data[key];
+      if (typeof child === 'object' && child !== null) {
+        extractChannelsFromBrowseData(child, channelSet, handleSet, channelMap, state);
       }
     }
   }
@@ -535,6 +793,84 @@ const YTSubscriptionService = (() => {
       }
     }
     return null;
+  }
+
+  /**
+   * Extracts ytInitialData JSON from YouTube /feed/channels HTML and parses channels + continuation token.
+   */
+  function extractChannelsFromHtml(html) {
+    const channelIds = new Set();
+    const handles = new Set();
+    const channelsMap = new Map();
+    let continuationToken = null;
+    let foundInitialData = false;
+
+    if (!html || typeof html !== 'string') {
+      return {
+        channelIds,
+        handles,
+        channelsList: [],
+        continuationToken: null,
+        foundInitialData: false
+      };
+    }
+
+    const markerRegex = /(?:var\s+ytInitialData|window\[['"]ytInitialData['"]\]|\bytInitialData)\s*=\s*\{/g;
+    let match;
+    while ((match = markerRegex.exec(html)) !== null) {
+      const startIdx = match.index + match[0].length - 1;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let endIdx = -1;
+
+      for (let i = startIdx; i < html.length; i++) {
+        const ch = html[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (endIdx !== -1) {
+        const jsonStr = html.slice(startIdx, endIdx + 1);
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (parsed && typeof parsed === 'object') {
+            foundInitialData = true;
+            const htmlState = { continuationToken: null };
+            extractChannelsFromBrowseData(parsed, channelIds, handles, channelsMap, htmlState);
+            continuationToken = htmlState.continuationToken || extractContinuationToken(parsed);
+            break;
+          }
+        } catch (e) {}
+      }
+    }
+
+    return {
+      channelIds,
+      handles,
+      channelsList: Array.from(channelsMap.values()),
+      continuationToken,
+      foundInitialData
+    };
   }
 
   /**
@@ -607,7 +943,8 @@ const YTSubscriptionService = (() => {
     }
 
     try {
-      const tabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
+      const rawTabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
+      const tabs = sortYouTubeTabs(rawTabs);
 
       for (const t of tabs) {
         if (t.id && (t.status === 'complete' || !t.discarded)) {
@@ -707,7 +1044,7 @@ const YTSubscriptionService = (() => {
       return { success: false, error: 'NOT_LOGGED_IN', channelId: canonicalId };
     }
 
-    const authHeader = await getSapisidHash(session.sapisid, 'https://www.youtube.com');
+    const authHeader = await getAuthHeader(session.cookies || session.sapisid, 'https://www.youtube.com');
     const headers = buildInnerTubeHeaders(session, authHeader);
 
     const payload = {
@@ -777,7 +1114,7 @@ const YTSubscriptionService = (() => {
       return { success: false, error: 'NOT_LOGGED_IN', channelId: canonicalId };
     }
 
-    const authHeader = await getSapisidHash(session.sapisid, 'https://www.youtube.com');
+    const authHeader = await getAuthHeader(session.cookies || session.sapisid, 'https://www.youtube.com');
     const headers = buildInnerTubeHeaders(session, authHeader);
 
     const payload = {
@@ -842,6 +1179,99 @@ const YTSubscriptionService = (() => {
   }
 
   /**
+   * Follows InnerTube browse continuation tokens up to 60 pages.
+   */
+  async function paginateInnerTubeContinuation(fetchUrl, headers, clientVersion, initialToken, channelIds, handles, channelsMap) {
+    let continuationToken = initialToken;
+    let pageCount = 0;
+    const maxPages = 60; // Elevated to 60 pages (~4,000+ subscriptions)
+    let paginationBroken = false;
+    let fetchError = null;
+
+    while (continuationToken && pageCount < maxPages) {
+      pageCount++;
+      const contPayload = {
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion,
+            originalUrl: 'https://www.youtube.com/feed/channels',
+            mainAppWebInfo: {
+              graftUrl: '/feed/channels'
+            }
+          }
+        },
+        continuation: continuationToken
+      };
+
+      try {
+        const contResp = await fetchWithTimeout(fetchUrl, {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify(contPayload)
+        }, 12000);
+
+        if (!contResp.ok) {
+          paginationBroken = true;
+          fetchError = `HTTP_${contResp.status}_AT_PAGE_${pageCount}`;
+          break;
+        }
+
+        const contJson = await contResp.json();
+        const contState = { continuationToken: null };
+        extractChannelsFromBrowseData(contJson, channelIds, handles, channelsMap, contState);
+        const nextToken = contState.continuationToken || extractContinuationToken(contJson);
+        if (!nextToken || nextToken === continuationToken) {
+          continuationToken = null;
+          break;
+        }
+        continuationToken = nextToken;
+      } catch (pErr) {
+        console.warn('[YTSubscriptionService] Error fetching continuation page:', pErr);
+        paginationBroken = true;
+        fetchError = pErr.message || 'PAGINATION_TIMEOUT';
+        break;
+      }
+    }
+
+    const isComplete = !paginationBroken && !continuationToken;
+    if (!isComplete && !fetchError && continuationToken) {
+      fetchError = 'MAX_PAGES_REACHED';
+    }
+    return { isComplete, fetchError };
+  }
+
+  /**
+   * Merges discovered channel objects into channelIds, handles, and channelsMap.
+   */
+  function mergeDiscoveredChannels(channelIds, handles, channelsMap, parsedData) {
+    if (!parsedData) return;
+    if (parsedData.channelIds) {
+      for (const id of parsedData.channelIds) channelIds.add(id);
+    }
+    if (parsedData.handles) {
+      for (const h of parsedData.handles) handles.add(h);
+    }
+    if (Array.isArray(parsedData.channelsList)) {
+      for (const ch of parsedData.channelsList) {
+        if (!ch || !ch.id) continue;
+        const existing = channelsMap.get(ch.id);
+        if (!existing) {
+          channelsMap.set(ch.id, ch);
+        } else {
+          if ((!existing.name || existing.name === existing.id || existing.name === existing.handle) && ch.name) {
+            existing.name = ch.name;
+          }
+          if (!existing.handle && ch.handle) existing.handle = ch.handle;
+          if (!existing.avatarUrl && ch.avatarUrl) existing.avatarUrl = ch.avatarUrl;
+          if (!existing.description && ch.description) existing.description = ch.description;
+        }
+      }
+    }
+  }
+
+  /**
    * Executes fetch subscribed channels directly in YouTube page context
    */
   async function executeFetchSubscribedChannelsDirect(forceRefresh = false, _isRetry = false) {
@@ -853,25 +1283,33 @@ const YTSubscriptionService = (() => {
     const channelIds = new Set();
     const handles = new Set();
     const channelsMap = new Map();
+    let source = 'innertube';
+    let diagnosticHint = null;
 
     if (!session.sapisid) {
+      diagnosticHint = '尚未偵測到有效的 YouTube 登入憑證（SAPISID Cookie）。請確認已在瀏覽器登入 YouTube 帳號，並重新整理 YouTube 分頁後再試。';
       cachedSubscribedChannels = {
         channelIds,
         handles,
         channelsList: [],
         isLoggedIn: false,
         isComplete: false,
-        fetchError: 'NO_SAPISID'
+        fetchError: 'NO_SAPISID',
+        source,
+        diagnosticHint
       };
       return cachedSubscribedChannels;
     }
 
     let isComplete = false;
     let fetchError = null;
+    let authHeader = '';
+    let headers = null;
+    let fetchUrl = '';
 
     try {
-      const authHeader = await getSapisidHash(session.sapisid, 'https://www.youtube.com');
-      const headers = buildInnerTubeHeaders(session, authHeader);
+      authHeader = await getAuthHeader(session.cookies || session.sapisid, 'https://www.youtube.com');
+      headers = buildInnerTubeHeaders(session, authHeader);
 
       const payload = {
         context: {
@@ -887,7 +1325,7 @@ const YTSubscriptionService = (() => {
         browseId: 'FEchannels'
       };
 
-      const fetchUrl = isYouTubePageContext()
+      fetchUrl = isYouTubePageContext()
         ? `/youtubei/v1/browse?key=${session.apiKey}`
         : `https://www.youtube.com/youtubei/v1/browse?key=${session.apiKey}`;
 
@@ -905,63 +1343,20 @@ const YTSubscriptionService = (() => {
 
       if (resp.ok) {
         const json = await resp.json();
-        extractChannelsFromBrowseData(json, channelIds, handles, channelsMap);
-
-        let continuationToken = extractContinuationToken(json);
-        let pageCount = 0;
-        const maxPages = 60; // Elevated to 60 pages (~4,000+ subscriptions)
-        let paginationBroken = false;
-
-        while (continuationToken && pageCount < maxPages) {
-          pageCount++;
-          const contPayload = {
-            context: {
-              client: {
-                clientName: 'WEB',
-                clientVersion: session.clientVersion,
-                originalUrl: 'https://www.youtube.com/feed/channels',
-                mainAppWebInfo: {
-                  graftUrl: '/feed/channels'
-                }
-              }
-            },
-            continuation: continuationToken
-          };
-
-          try {
-            const contResp = await fetchWithTimeout(fetchUrl, {
-              method: 'POST',
-              headers,
-              credentials: 'include',
-              body: JSON.stringify(contPayload)
-            }, 12000);
-
-            if (!contResp.ok) {
-              paginationBroken = true;
-              fetchError = `HTTP_${contResp.status}_AT_PAGE_${pageCount}`;
-              break;
-            }
-
-            const contJson = await contResp.json();
-            extractChannelsFromBrowseData(contJson, channelIds, handles, channelsMap);
-            const nextToken = extractContinuationToken(contJson);
-            if (!nextToken || nextToken === continuationToken) {
-              continuationToken = null;
-              break;
-            }
-            continuationToken = nextToken;
-          } catch (pErr) {
-            console.warn('[YTSubscriptionService] Error fetching continuation page:', pErr);
-            paginationBroken = true;
-            fetchError = pErr.message || 'PAGINATION_TIMEOUT';
-            break;
-          }
-        }
-
-        isComplete = !paginationBroken && !continuationToken;
-        if (!isComplete && !fetchError && continuationToken) {
-          fetchError = 'MAX_PAGES_REACHED';
-        }
+        const browseState = { continuationToken: null };
+        extractChannelsFromBrowseData(json, channelIds, handles, channelsMap, browseState);
+        const continuationToken = browseState.continuationToken || extractContinuationToken(json);
+        const pageRes = await paginateInnerTubeContinuation(
+          fetchUrl,
+          headers,
+          session.clientVersion,
+          continuationToken,
+          channelIds,
+          handles,
+          channelsMap
+        );
+        isComplete = pageRes.isComplete;
+        fetchError = pageRes.fetchError;
       } else {
         fetchError = `HTTP_${resp.status}`;
       }
@@ -970,20 +1365,97 @@ const YTSubscriptionService = (() => {
       fetchError = err.message || 'REQUEST_FAILED';
     }
 
-    const channelsList = Array.from(channelsMap.values());
-    for (const ch of channelsList) {
-      if (ch && /^UC[a-zA-Z0-9_-]{22}$/.test(ch.id || '')) {
-        resolvedChannelCache.set(ch.id.toLowerCase(), ch);
-        if (ch.handle) {
-          const hLower = ch.handle.toLowerCase();
-          resolvedChannelCache.set(hLower, ch);
-          resolvedChannelCache.set(hLower.replace(/^@/, ''), ch);
+    // HTML /feed/channels fallback when primary InnerTube fails (non-auth or HTTP error) or yields 0 channels
+    const isPrimaryAuthError = Boolean(fetchError && (fetchError.includes('401') || fetchError.includes('403')));
+    if (session.sapisid && !isPrimaryAuthError && (Boolean(fetchError) || channelsMap.size === 0)) {
+      try {
+        const htmlResp = await fetchWithTimeout('https://www.youtube.com/feed/channels', {
+          credentials: 'include',
+          headers: { 'Accept': 'text/html' }
+        }, 12000);
+
+        if (htmlResp.ok) {
+          const html = await htmlResp.text();
+          const htmlData = extractChannelsFromHtml(html);
+          mergeDiscoveredChannels(channelIds, handles, channelsMap, htmlData);
+
+          let fallbackComplete = false;
+          let fallbackError = null;
+
+          if (htmlData.continuationToken) {
+            const fallbackCfg = extractYtConfigFromText(html, {
+              apiKey: session.apiKey,
+              clientVersion: session.clientVersion,
+              visitorData: session.visitorData,
+              sessionIndex: session.sessionIndex,
+              delegatedSessionId: session.delegatedSessionId
+            });
+            const contApiKey = fallbackCfg.apiKey || session.apiKey;
+            if (contApiKey) {
+              const contUrl = isYouTubePageContext()
+                ? `/youtubei/v1/browse?key=${contApiKey}`
+                : `https://www.youtube.com/youtubei/v1/browse?key=${contApiKey}`;
+              const contHeaders = headers || buildInnerTubeHeaders({
+                ...session,
+                clientVersion: fallbackCfg.clientVersion || session.clientVersion,
+                visitorData: fallbackCfg.visitorData || session.visitorData,
+                sessionIndex: fallbackCfg.sessionIndex || session.sessionIndex,
+                delegatedSessionId: fallbackCfg.delegatedSessionId || session.delegatedSessionId
+              }, authHeader);
+              const contRes = await paginateInnerTubeContinuation(
+                contUrl,
+                contHeaders,
+                fallbackCfg.clientVersion || session.clientVersion,
+                htmlData.continuationToken,
+                channelIds,
+                handles,
+                channelsMap
+              );
+              fallbackComplete = contRes.isComplete;
+              fallbackError = contRes.fetchError;
+            } else {
+              fallbackComplete = false;
+              fallbackError = 'MISSING_API_KEY_FOR_CONTINUATION';
+            }
+          } else {
+            fallbackComplete = htmlData.foundInitialData;
+          }
+
+          if (channelsMap.size > 0) {
+            source = 'html_fallback';
+            isComplete = fallbackComplete;
+            if (isComplete) {
+              fetchError = null;
+            } else if (fallbackError) {
+              fetchError = fallbackError;
+            }
+          }
+        } else if (!fetchError) {
+          fetchError = `HTML_FALLBACK_HTTP_${htmlResp.status}`;
+        }
+      } catch (fallbackErr) {
+        console.warn('[YTSubscriptionService] HTML /feed/channels fallback error:', fallbackErr);
+        if (!fetchError) {
+          fetchError = fallbackErr.message || 'HTML_FALLBACK_FAILED';
         }
       }
     }
 
+    const channelsList = Array.from(channelsMap.values());
+    cacheSubscribedChannelsList(channelsList);
+
     const isAuthError = Boolean(fetchError && (fetchError.includes('401') || fetchError.includes('403') || fetchError === 'NO_SAPISID'));
     const isLoggedIn = !isAuthError && Boolean(session && session.sapisid);
+
+    if (channelsList.length === 0) {
+      if (!session.sapisid || isAuthError) {
+        diagnosticHint = '尚未偵測到有效的 YouTube 登入憑證。請確認已在瀏覽器登入 YouTube 帳號（若使用品牌帳戶請切換至對應頻道並重新整理 YouTube 分頁），再重試同步。';
+      } else if (fetchError) {
+        diagnosticHint = `無法從 YouTube 取得訂閱清單（${fetchError}）。請確認網路連線正常，或先開啟 https://www.youtube.com/feed/channels 確認登入狀態後再試。`;
+      } else {
+        diagnosticHint = 'YouTube 未回傳任何已訂閱頻道。若您確定有訂閱，可能是目前使用中的預設帳號／品牌帳戶沒有訂閱內容，請在 YouTube 右上角切換至正確帳戶並重新整理頁面後再同步。';
+      }
+    }
 
     const result = {
       channelIds,
@@ -991,7 +1463,9 @@ const YTSubscriptionService = (() => {
       channelsList,
       isLoggedIn,
       isComplete,
-      fetchError
+      fetchError,
+      source,
+      diagnosticHint
     };
 
     if (isComplete) {
@@ -1047,16 +1521,7 @@ const YTSubscriptionService = (() => {
           const channelIds = new Set(res.channelIds || []);
           const handles = new Set(res.handles || []);
           const channelsList = res.channelsList || [];
-          for (const ch of channelsList) {
-            if (ch && /^UC[a-zA-Z0-9_-]{22}$/.test(ch.id || '')) {
-              resolvedChannelCache.set(ch.id.toLowerCase(), ch);
-              if (ch.handle) {
-                const hLower = ch.handle.toLowerCase();
-                resolvedChannelCache.set(hLower, ch);
-                resolvedChannelCache.set(hLower.replace(/^@/, ''), ch);
-              }
-            }
-          }
+          cacheSubscribedChannelsList(channelsList);
           const isComplete = res.isComplete !== false;
           const result = {
             channelIds,
@@ -1064,7 +1529,9 @@ const YTSubscriptionService = (() => {
             channelsList,
             isLoggedIn: res.isLoggedIn !== false,
             isComplete,
-            fetchError: res.fetchError || null
+            fetchError: res.fetchError || null,
+            source: res.source || 'innertube',
+            diagnosticHint: res.diagnosticHint || null
           };
           if (isComplete) {
             cachedSubscribedChannels = result;
@@ -1502,7 +1969,10 @@ const YTSubscriptionService = (() => {
     isYouTubePageContext,
     verifySubscriptionResult,
     getSapisidHash,
+    getAuthHeader,
+    getSapisidCookies,
     getSapisidCookie,
+    extractYtConfigFromText,
     getAuthSession,
     clearSessionCache,
     buildSafeYouTubeChannelUrl,
@@ -1519,6 +1989,8 @@ const YTSubscriptionService = (() => {
     unsubscribeChannel,
     batchSubscribeWithProgress,
     batchUnsubscribeWithProgress,
+    extractChannelsFromBrowseData,
+    extractChannelsFromHtml,
     extractContinuationToken
   };
 })();

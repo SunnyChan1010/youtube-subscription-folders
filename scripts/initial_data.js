@@ -1,3 +1,12 @@
+/** Starter auto-categorization keywords mapped by default folder ID **/
+const DEFAULT_FOLDER_KEYWORDS = {
+  folder_tech: ["科技", "3C", "AI", "人工智慧", "人工智能", "程式", "編程", "軟體", "硬體", "開箱", "評測", "蘋果", "手機", "電腦", "Tech", "Coding", "Dev", "Programming", "Apple", "Hardware", "Software", "Linus", "MKBHD"],
+  folder_gaming: ["遊戲", "電玩", "實況", "攻略", "手遊", "電競", "主機", "Game", "Gaming", "Gamer", "PlayStation", "Nintendo", "Xbox", "Steam", "Esports", "Twitch"],
+  folder_entertainment: ["電影", "影評", "戲劇", "動漫", "動畫", "綜藝", "娛樂", "解說", "追劇", "劇評", "Movie", "Cinema", "Film", "Anime", "Netflix", "Comedy", "Vlog"],
+  folder_knowledge: ["知識", "科普", "科學", "歷史", "財經", "投資", "理財", "學習", "效率", "閱讀", "說書", "心理", "哲學", "經濟", "Science", "Education", "History", "Finance", "TED", "Productivity"],
+  folder_music: ["音樂", "歌曲", "翻唱", "樂團", "吉他", "鋼琴", "生活", "美食", "料理", "旅遊", "Music", "Official", "Records", "VEVO", "Cover", "Lo-Fi", "Cooking", "Travel"]
+};
+
 /** Default template folders without personal channel data **/
 const YT_INITIAL_DATA = {
   "folders": [
@@ -6,6 +15,7 @@ const YT_INITIAL_DATA = {
       "icon": "💻",
       "name": "科技 3C (Tech & AI)",
       "description": "科技最新資訊、AI 工具、軟硬體評測",
+      "autoKeywords": [...DEFAULT_FOLDER_KEYWORDS.folder_tech],
       "channels": []
     },
     {
@@ -13,6 +23,7 @@ const YT_INITIAL_DATA = {
       "icon": "🎮",
       "name": "電玩遊戲 (Gaming)",
       "description": "遊戲實況、新遊試玩、遊戲攻略與精華",
+      "autoKeywords": [...DEFAULT_FOLDER_KEYWORDS.folder_gaming],
       "channels": []
     },
     {
@@ -20,6 +31,7 @@ const YT_INITIAL_DATA = {
       "icon": "🎬",
       "name": "影視娛樂 (Cinema & Movies)",
       "description": "電影影評、電視劇、流行影視解說",
+      "autoKeywords": [...DEFAULT_FOLDER_KEYWORDS.folder_entertainment],
       "channels": []
     },
     {
@@ -27,6 +39,7 @@ const YT_INITIAL_DATA = {
       "icon": "🧠",
       "name": "知識成長 (Productivity & Science)",
       "description": "科普知識、思維學習、生產力與個人成長",
+      "autoKeywords": [...DEFAULT_FOLDER_KEYWORDS.folder_knowledge],
       "channels": []
     },
     {
@@ -34,6 +47,7 @@ const YT_INITIAL_DATA = {
       "icon": "🎵",
       "name": "音樂生活 (Music & Lifestyle)",
       "description": "音樂串流、生活放鬆、日常休閒",
+      "autoKeywords": [...DEFAULT_FOLDER_KEYWORDS.folder_music],
       "channels": []
     }
   ],
@@ -208,6 +222,7 @@ function normalizeHandle(h) {
 
 const YTFolderUtils = {
   ALLOWED_AVATAR_HOSTS,
+  DEFAULT_FOLDER_KEYWORDS,
   isSafeRegexPattern,
   escapeHtml,
   sanitizeUrl,
@@ -224,6 +239,7 @@ if (typeof globalThis !== 'undefined') {
   globalThis.YT_DEFAULT_AVATAR = YT_DEFAULT_AVATAR;
   globalThis.YT_INVALID_CHANNEL_TITLES = YT_INVALID_CHANNEL_TITLES;
   globalThis.ALLOWED_AVATAR_HOSTS = ALLOWED_AVATAR_HOSTS;
+  globalThis.DEFAULT_FOLDER_KEYWORDS = DEFAULT_FOLDER_KEYWORDS;
   globalThis.isSafeRegexPattern = isSafeRegexPattern;
   globalThis.isSystemActionTitle = isSystemActionTitle;
   globalThis.YTFolderUtils = YTFolderUtils;
@@ -235,6 +251,7 @@ if (typeof module !== 'undefined') {
   module.exports.YT_DEFAULT_AVATAR = YT_DEFAULT_AVATAR;
   module.exports.YT_INVALID_CHANNEL_TITLES = YT_INVALID_CHANNEL_TITLES;
   module.exports.ALLOWED_AVATAR_HOSTS = ALLOWED_AVATAR_HOSTS;
+  module.exports.DEFAULT_FOLDER_KEYWORDS = DEFAULT_FOLDER_KEYWORDS;
   module.exports.isSafeRegexPattern = isSafeRegexPattern;
   module.exports.isSystemActionTitle = isSystemActionTitle;
   module.exports.YTFolderUtils = YTFolderUtils;
