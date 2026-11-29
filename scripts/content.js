@@ -42,7 +42,30 @@
   let feedDurationFilter = 'all';
   let feedSearchDebounceTimer = null;
   let feedObserver = null;
+  let observedFeedContentsEl = null;
+  let isFilterRafScheduled = false;
   let isApplyingFilter = false;
+  let pendingApplyFilterForce = false;
+  let reapplyFilterAfterCurrent = false;
+  let suppressSettingsOnlyEchoUntil = 0;
+
+  // F-03: WeakMap card evaluation cache & incremental O(delta N) tracking
+  const cardEvalCache = new WeakMap();
+  const pendingFeedCards = new Set();
+  const pendingShelfSections = new Set();
+  let lastAppliedFilterStateKey = '';
+  let lastAppliedFeedRoot = null;
+  let cachedActiveFeedRoot = null;
+  let cachedFeedContentsEl = null;
+  let cachedFeedEmptyStateEl = null;
+  let cachedFeedPumpStatusEl = null;
+  let cachedScopedContinuation = null;
+  let continuationCacheDirty = true;
+  let lastContinuationSearchRoot = null;
+  let hasCompletedInitialFullPass = false;
+  let needsVisibleRecount = false;
+  let currentVisibleCardCount = 0;
+  let lastFeedBatchAddedAt = 0;
 
   // Global floating dropdown element attached to document.body
   let globalFloatingDropdown = null;
@@ -77,7 +100,17 @@
       '#avatar-container a',
       'yt-content-metadata-view-model a[href*="/@"]',
       'yt-content-metadata-view-model a[href*="/channel/"]',
-      'yt-decorated-avatar-view-model a'
+      'yt-decorated-avatar-view-model a',
+      'yt-lockup-metadata-view-model a[href*="/@"]',
+      'yt-lockup-metadata-view-model a[href*="/channel/"]',
+      'yt-avatar-stack-view-model a[href*="/@"]',
+      'yt-avatar-stack-view-model a[href*="/channel/"]'
+    ],
+    continuation: [
+      'ytd-continuation-item-renderer'
+    ],
+    gridRow: [
+      'ytd-rich-grid-row'
     ],
     sidebarGuide: [
       'ytd-guide-renderer #sections',
@@ -190,7 +223,11 @@
   async function harvestSidebarSubscriptions() {
     if (hasHarvestedSidebarThisSession || sidebarHarvestAttempts >= 3) return;
     sidebarHarvestAttempts++;
-    const entries = document.querySelectorAll('ytd-guide-section-renderer ytd-guide-entry-renderer');
+    const sidebarEl = document.getElementById('yt-org-sidebar-section');
+    const guideRoot = (sidebarEl && sidebarEl.parentElement) ||
+                      document.querySelector('#guide-inner-content #sections, ytd-guide-renderer #sections');
+    if (!guideRoot || typeof guideRoot.querySelectorAll !== 'function') return;
+    const entries = guideRoot.querySelectorAll('ytd-guide-section-renderer ytd-guide-entry-renderer');
     if (!entries || entries.length === 0) return;
 
     const discovered = [];
@@ -390,11 +427,16 @@
     }
   }
 
+  function updateLocalSettingsWithEchoSuppression(partialSettings) {
+    suppressSettingsOnlyEchoUntil = Date.now() + 500;
+    return YTFolderStorage.updateSettings(partialSettings);
+  }
+
   function persistFeedFilterFolderState() {
     cachedSettings.selectedFeedFolderIds = Array.from(selectedFilterFolderIds);
     cachedSettings.mutedFeedFolderIds = Array.from(mutedFilterFolderIds);
     cachedSettings.activeFeedFolderId = activeFilterFolderId;
-    YTFolderStorage.updateSettings({
+    updateLocalSettingsWithEchoSuppression({
       activeFeedFolderId: activeFilterFolderId,
       selectedFeedFolderIds: cachedSettings.selectedFeedFolderIds,
       mutedFeedFolderIds: cachedSettings.mutedFeedFolderIds
@@ -613,7 +655,7 @@
         const card = container.querySelector('#yt-org-onboarding-card');
         if (card) card.style.display = 'none';
         cachedSettings.dismissedOnboarding = true;
-        await YTFolderStorage.updateSettings({ dismissedOnboarding: true });
+        await updateLocalSettingsWithEchoSuppression({ dismissedOnboarding: true });
       };
     }
 
@@ -766,8 +808,7 @@
         sublist.classList.toggle('user-expanded', isExp);
         if (!cachedSettings.expandedFolders) cachedSettings.expandedFolders = {};
         cachedSettings.expandedFolders[folderId] = isExp;
-        suppressNextStorageSidebarRebuild = true;
-        await YTFolderStorage.updateSettings({ expandedFolders: cachedSettings.expandedFolders });
+        await updateLocalSettingsWithEchoSuppression({ expandedFolders: cachedSettings.expandedFolders });
       }
     }
 
@@ -820,7 +861,6 @@
         selectedFilterFolderIds.add(folderId);
         mutedFilterFolderIds.delete(folderId);
         activeFilterFolderId = folderId;
-        suppressNextStorageSidebarRebuild = true;
         persistFeedFilterFolderState();
         if (!window.location.pathname.startsWith('/feed/subscriptions')) {
           window.location.href = `/feed/subscriptions`;
@@ -837,36 +877,258 @@
   // ---------------------------------------------------------------------------
   // 2. Subscriptions Feed Filtering (/feed/subscriptions)
   // ---------------------------------------------------------------------------
+  const INITIAL_FILL_TARGET_VISIBLE = 8;
+  const INITIAL_FILL_MAX_BATCHES = 10;
+  const SCROLL_WAVE_ADD_VISIBLE = 6;
+  const SCROLL_WAVE_MAX_BATCHES = 8;
+  const PUMP_INFLIGHT_WAIT_MS = 1500;
+  const PUMP_STALL_TIMEOUT_MS = 2500;
+  const PUMP_MAX_CONSECUTIVE_STALLS = 2;
+
+  let isPumping = false;
+  let pumpMode = 'idle'; // 'idle' | 'initial' | 'wave'
+  let pumpStatusState = 'idle'; // 'idle' | 'scanning' | 'paused' | 'stalled' | 'exhausted' | 'target_reached'
+  let pumpBatchesSent = 0;
+  let pumpTargetVisible = INITIAL_FILL_TARGET_VISIBLE;
+  let pumpMaxBatches = INITIAL_FILL_MAX_BATCHES;
+  let pumpInFlight = false;
+  let pumpInFlightStartedAt = 0;
+  let pumpConsecutiveStalls = 0;
+  let pumpSpinnerWaitCount = 0;
+  let pumpUserPaused = false;
+  let pumpExhausted = false;
+  let lastPumpKey = '';
+  let lastPumpedFolderId = null;
+  let pumpTimer = null;
+  let continuationObserver = null;
+  let observedContinuationEl = null;
+  let scrollFallbackBound = false;
+  let scrollFallbackRafPending = false;
+  let lastScrollY = 0;
+  let isScrollingUp = false;
+
+  function hasHiddenAncestor(el) {
+    if (!el) return true;
+    if (typeof el.closest === 'function' && el.closest('[hidden], ytd-browse[hidden]')) {
+      return true;
+    }
+    let cur = el;
+    while (cur) {
+      if (cur.hidden === true || (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden'))) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function findClosestMatchingAncestor(el, selector) {
+    if (!el || !selector) return null;
+    if (typeof el.closest === 'function') {
+      return el.closest(selector);
+    }
+    let cur = el;
+    while (cur) {
+      if (typeof cur.matches === 'function' && cur.matches(selector)) {
+        return cur;
+      }
+      cur = cur.parentElement || cur.parentNode;
+    }
+    return null;
+  }
+
+  function getActiveSubscriptionsFeedRoot() {
+    if (
+      cachedActiveFeedRoot &&
+      cachedActiveFeedRoot.isConnected !== false &&
+      (!document.contains || document.contains(cachedActiveFeedRoot)) &&
+      !hasHiddenAncestor(cachedActiveFeedRoot)
+    ) {
+      return cachedActiveFeedRoot;
+    }
+    const candidates = [
+      'ytd-browse[page-subtype="subscriptions"]:not([hidden]) ytd-rich-grid-renderer',
+      'ytd-browse[page-subtype="subscriptions"]:not([hidden]) ytd-two-column-browse-results-renderer #primary',
+      'ytd-browse[page-subtype="subscriptions"]:not([hidden]) ytd-section-list-renderer',
+      'ytd-browse[page-subtype="subscriptions"]:not([hidden])',
+      'ytd-browse:not([hidden]) ytd-rich-grid-renderer',
+      'ytd-rich-grid-renderer'
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const list = document.querySelectorAll(candidates[i]);
+      for (let j = 0; j < list.length; j++) {
+        if (!hasHiddenAncestor(list[j])) {
+          cachedActiveFeedRoot = list[j];
+          return cachedActiveFeedRoot;
+        }
+      }
+    }
+    cachedActiveFeedRoot = null;
+    return null;
+  }
+
+  function findScopedContinuation(feedRoot) {
+    if (
+      cachedScopedContinuation &&
+      cachedScopedContinuation.isConnected !== false &&
+      !hasHiddenAncestor(cachedScopedContinuation)
+    ) {
+      if (!feedRoot || feedRoot === document || !feedRoot.contains || feedRoot.contains(cachedScopedContinuation)) {
+        return cachedScopedContinuation;
+      }
+    }
+
+    const effectiveRoot = feedRoot || document;
+    // O(1) fast checks at typical YouTube continuation positions
+    const contentsEl = cachedFeedContentsEl || (effectiveRoot.querySelector ? effectiveRoot.querySelector('#contents') : null);
+    if (contentsEl && contentsEl.lastElementChild && contentsEl.lastElementChild.tagName === 'YTD-CONTINUATION-ITEM-RENDERER') {
+      if (!hasHiddenAncestor(contentsEl.lastElementChild)) {
+        cachedScopedContinuation = contentsEl.lastElementChild;
+        continuationCacheDirty = false;
+        lastContinuationSearchRoot = effectiveRoot;
+        return cachedScopedContinuation;
+      }
+    }
+    if (effectiveRoot.lastElementChild && effectiveRoot.lastElementChild.tagName === 'YTD-CONTINUATION-ITEM-RENDERER') {
+      if (!hasHiddenAncestor(effectiveRoot.lastElementChild)) {
+        cachedScopedContinuation = effectiveRoot.lastElementChild;
+        continuationCacheDirty = false;
+        lastContinuationSearchRoot = effectiveRoot;
+        return cachedScopedContinuation;
+      }
+    }
+
+    if (!continuationCacheDirty && lastContinuationSearchRoot === effectiveRoot) {
+      return cachedScopedContinuation && cachedScopedContinuation.isConnected !== false && !hasHiddenAncestor(cachedScopedContinuation)
+        ? cachedScopedContinuation
+        : null;
+    }
+
+    const selector = YT_DOM_SELECTORS.continuation.join(', ');
+    const searchRoots = [];
+    if (feedRoot && feedRoot !== document) {
+      searchRoots.push(feedRoot);
+      const subBrowse = findClosestMatchingAncestor(feedRoot, 'ytd-browse[page-subtype="subscriptions"]');
+      if (subBrowse && !hasHiddenAncestor(subBrowse) && !searchRoots.includes(subBrowse)) {
+        searchRoots.push(subBrowse);
+      }
+    } else {
+      const activeSubBrowse = document.querySelector('ytd-browse[page-subtype="subscriptions"]:not([hidden])');
+      if (activeSubBrowse && !hasHiddenAncestor(activeSubBrowse)) {
+        searchRoots.push(activeSubBrowse);
+      } else {
+        searchRoots.push(document);
+      }
+    }
+
+    continuationCacheDirty = false;
+    lastContinuationSearchRoot = effectiveRoot;
+    for (let i = 0; i < searchRoots.length; i++) {
+      const root = searchRoots[i];
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const candidates = root.querySelectorAll(selector);
+      for (let j = 0; j < candidates.length; j++) {
+        if (!hasHiddenAncestor(candidates[j])) {
+          cachedScopedContinuation = candidates[j];
+          return cachedScopedContinuation;
+        }
+      }
+    }
+    cachedScopedContinuation = null;
+    return null;
+  }
+
+  function isAnyFeedFilterActive() {
+    const hasFolderOrMute =
+      selectedFilterFolderIds.size > 0 ||
+      (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') ||
+      mutedFilterFolderIds.size > 0;
+    return Boolean(
+      hasFolderOrMute ||
+      cachedSettings.hideWatched ||
+      cachedSettings.hideShorts ||
+      cachedSettings.onlyLive ||
+      feedDurationFilter !== 'all' ||
+      feedSearchQuery.length > 0
+    );
+  }
+
+  function teardownFeedFilterAndPump(options) {
+    if (options && options.clearHiddenClasses) {
+      const clearRoot = lastAppliedFeedRoot || document;
+      if (clearRoot && typeof clearRoot.querySelectorAll === 'function') {
+        clearRoot.querySelectorAll(YT_DOM_SELECTORS.shelfSections.join(', ')).forEach(shelf => {
+          shelf.classList.remove('yt-org-hidden-shelf', 'yt-org-hidden');
+        });
+        clearRoot.querySelectorAll(YT_DOM_SELECTORS.videoCards.join(', ')).forEach(card => {
+          card.classList.remove(
+            'yt-org-hidden',
+            'yt-org-hidden-card',
+            'yt-org-card-hidden',
+            'yt-org-hidden-watched',
+            'yt-org-hidden-shorts',
+            'yt-org-hidden-nonlive',
+            'yt-org-hidden-live',
+            'yt-org-hidden-duration',
+            'yt-org-hidden-search'
+          );
+          cardEvalCache.delete(card);
+        });
+        clearRoot.querySelectorAll(YT_DOM_SELECTORS.gridRow.join(', ')).forEach(row => {
+          row.classList.remove('yt-org-empty-row');
+        });
+      }
+    }
+
+    const existingBar = document.getElementById('yt-org-feed-filter-bar');
+    if (existingBar) existingBar.remove();
+    const existingContainer = document.getElementById('yt-org-feed-filter-container');
+    if (existingContainer) existingContainer.remove();
+    const emptyState = document.getElementById('yt-org-feed-empty-state');
+    if (emptyState) emptyState.remove();
+    const pumpStatusEl = document.getElementById('yt-org-feed-pump-status');
+    if (pumpStatusEl) pumpStatusEl.remove();
+
+    if (feedMutationDebounceTimer) {
+      clearTimeout(feedMutationDebounceTimer);
+      feedMutationDebounceTimer = null;
+    }
+    if (feedObserver) {
+      feedObserver.disconnect();
+      feedObserver = null;
+    }
+    observedFeedContentsEl = null;
+    cachedActiveFeedRoot = null;
+    cachedFeedContentsEl = null;
+    cachedFeedEmptyStateEl = null;
+    cachedFeedPumpStatusEl = null;
+    cachedScopedContinuation = null;
+    continuationCacheDirty = true;
+    lastContinuationSearchRoot = null;
+    pendingFeedCards.clear();
+    pendingShelfSections.clear();
+    hasCompletedInitialFullPass = false;
+    lastAppliedFilterStateKey = '';
+    lastAppliedFeedRoot = null;
+    needsVisibleRecount = false;
+    currentVisibleCardCount = 0;
+
+    teardownFeedPump();
+  }
+
   function checkAndInjectFeedFilter() {
     if (cachedSettings && cachedSettings.showFeedFilter === false) {
-      const existingBar = document.getElementById('yt-org-feed-filter-bar');
-      if (existingBar) existingBar.remove();
-      const existingContainer = document.getElementById('yt-org-feed-filter-container');
-      if (existingContainer) existingContainer.remove();
-      const emptyState = document.getElementById('yt-org-feed-empty-state');
-      if (emptyState) emptyState.remove();
+      teardownFeedFilterAndPump({ clearHiddenClasses: true });
       return;
     }
 
     const isFeedPage = window.location.pathname.startsWith('/feed/subscriptions');
     if (!isFeedPage) {
-      const existing = document.getElementById('yt-org-feed-filter-container');
-      if (existing) existing.remove();
-      const emptyState = document.getElementById('yt-org-feed-empty-state');
-      if (emptyState) emptyState.remove();
-      if (feedObserver) {
-        feedObserver.disconnect();
-        feedObserver = null;
-      }
+      teardownFeedFilterAndPump({ clearHiddenClasses: false });
       return;
     }
 
-    const feedGrid = document.querySelector('ytd-browse[page-subtype="subscriptions"] ytd-rich-grid-renderer') ||
-                     document.querySelector('ytd-browse ytd-rich-grid-renderer') ||
-                     document.querySelector('ytd-browse[page-subtype="subscriptions"] ytd-two-column-browse-results-renderer #primary') ||
-                     document.querySelector('ytd-browse[page-subtype="subscriptions"] ytd-section-list-renderer') ||
-                     document.querySelector('ytd-browse[page-subtype="subscriptions"]') ||
-                     document.querySelector('ytd-rich-grid-renderer');
+    const feedGrid = getActiveSubscriptionsFeedRoot();
     if (!feedGrid) return;
 
     let filterContainer = document.getElementById('yt-org-feed-filter-container');
@@ -884,6 +1146,59 @@
 
     renderFeedFilterBar(filterContainer);
     setupFeedObserver(feedGrid);
+    applyFeedFilters();
+  }
+
+  function updateFeedToggleButtonsUI() {
+    const hideWatchedBtn = document.getElementById('yt-org-btn-hide-watched');
+    if (hideWatchedBtn) {
+      const val = Boolean(cachedSettings.hideWatched);
+      hideWatchedBtn.classList.toggle('active', val);
+      hideWatchedBtn.innerHTML = `<span>${val ? '👁️‍🗨️ 已隱藏已看' : '👁️ 隱藏已看'}</span>`;
+    }
+    const hideShortsBtn = document.getElementById('yt-org-btn-hide-shorts');
+    if (hideShortsBtn) {
+      const val = Boolean(cachedSettings.hideShorts);
+      hideShortsBtn.classList.toggle('active', val);
+      hideShortsBtn.innerHTML = `<span>${val ? '🚫 已隱藏 Shorts' : '🚫 隱藏 Shorts'}</span>`;
+    }
+    const onlyLiveBtn = document.getElementById('yt-org-btn-only-live');
+    if (onlyLiveBtn) {
+      const val = Boolean(cachedSettings.onlyLive);
+      onlyLiveBtn.classList.toggle('active', val);
+      onlyLiveBtn.innerHTML = `<span>${val ? '🔴 僅顯示直播' : '📡 僅看直播'}</span>`;
+    }
+  }
+
+  function resetAllFeedFilters() {
+    selectedFilterFolderIds.clear();
+    mutedFilterFolderIds.clear();
+    activeFilterFolderId = 'all';
+    feedSearchQuery = '';
+    feedDurationFilter = 'all';
+    cachedSettings.activeFeedFolderId = 'all';
+    cachedSettings.selectedFeedFolderIds = [];
+    cachedSettings.mutedFeedFolderIds = [];
+    cachedSettings.feedDurationFilter = 'all';
+    cachedSettings.hideWatched = false;
+    cachedSettings.hideShorts = false;
+    cachedSettings.onlyLive = false;
+    updateLocalSettingsWithEchoSuppression({
+      activeFeedFolderId: 'all',
+      selectedFeedFolderIds: [],
+      mutedFeedFolderIds: [],
+      feedDurationFilter: 'all',
+      hideWatched: false,
+      hideShorts: false,
+      onlyLive: false
+    });
+    const searchInputEl = document.getElementById('yt-org-feed-search-input');
+    if (searchInputEl) searchInputEl.value = '';
+    const durationSelectEl = document.getElementById('yt-org-feed-duration-select');
+    if (durationSelectEl) durationSelectEl.value = 'all';
+    updateFeedFilterChipsUI();
+    updateFeedToggleButtonsUI();
+    updateSidebarActiveClassesInPlace();
     applyFeedFilters();
   }
 
@@ -958,9 +1273,6 @@
           feedSearchDebounceTimer = null;
           feedSearchQuery = searchInput.value.trim().toLowerCase();
           applyFeedFilters();
-          pumpAttempts = 0;
-          lastPumpedFolderId = null;
-          pumpFeedIfNeeded();
         }, 120);
       });
 
@@ -985,11 +1297,8 @@
       durationSelect.addEventListener('change', () => {
         feedDurationFilter = durationSelect.value;
         cachedSettings.feedDurationFilter = feedDurationFilter;
-        YTFolderStorage.updateSettings({ feedDurationFilter });
+        updateLocalSettingsWithEchoSuppression({ feedDurationFilter });
         applyFeedFilters();
-        pumpAttempts = 0;
-        lastPumpedFolderId = null;
-        pumpFeedIfNeeded();
       });
 
       filterActionsEl.insertBefore(durationSelect, filterActionsEl.firstChild);
@@ -1024,11 +1333,12 @@
       }
       persistFeedFilterFolderState();
       updateFeedFilterChipsUI();
+      updateSidebarActiveClassesInPlace();
       applyFeedFilters();
     }
 
     container.querySelectorAll('.yt-org-chip').forEach(btn => {
-      btn.onclick = (e) => {
+      btn.addEventListener('click', (e) => {
         const folderId = btn.dataset.folderId;
         if (e.altKey && folderId !== 'all') {
           e.preventDefault();
@@ -1065,55 +1375,53 @@
         }
         persistFeedFilterFolderState();
         updateFeedFilterChipsUI();
+        updateSidebarActiveClassesInPlace();
         applyFeedFilters();
-      };
+      });
 
       // Phase 4.2 Focus Mute Mode (Right-click contextmenu)
-      btn.oncontextmenu = (e) => {
+      btn.addEventListener('contextmenu', (e) => {
         const folderId = btn.dataset.folderId;
         if (folderId === 'all') return;
         e.preventDefault();
         toggleFolderMute(folderId);
-      };
+      });
     });
 
     const hideWatchedBtn = container.querySelector('#yt-org-btn-hide-watched');
     if (hideWatchedBtn) {
-      hideWatchedBtn.onclick = async () => {
+      hideWatchedBtn.addEventListener('click', async () => {
         const newVal = !cachedSettings.hideWatched;
         cachedSettings.hideWatched = newVal;
-        await YTFolderStorage.updateSettings({ hideWatched: newVal });
-        hideWatchedBtn.classList.toggle('active', newVal);
-        hideWatchedBtn.innerHTML = `<span>${newVal ? '👁️‍🗨️ 已隱藏已看' : '👁️ 隱藏已看'}</span>`;
+        await updateLocalSettingsWithEchoSuppression({ hideWatched: newVal });
+        updateFeedToggleButtonsUI();
         applyFeedFilters();
         showToast(newVal ? '已開啟：自動隱藏已觀看影片' : '已關閉：顯示所有影片');
-      };
+      });
     }
 
     const hideShortsBtn = container.querySelector('#yt-org-btn-hide-shorts');
     if (hideShortsBtn) {
-      hideShortsBtn.onclick = async () => {
+      hideShortsBtn.addEventListener('click', async () => {
         const newVal = !cachedSettings.hideShorts;
         cachedSettings.hideShorts = newVal;
-        await YTFolderStorage.updateSettings({ hideShorts: newVal });
-        hideShortsBtn.classList.toggle('active', newVal);
-        hideShortsBtn.innerHTML = `<span>${newVal ? '🚫 已隱藏 Shorts' : '🚫 隱藏 Shorts'}</span>`;
+        await updateLocalSettingsWithEchoSuppression({ hideShorts: newVal });
+        updateFeedToggleButtonsUI();
         applyFeedFilters();
         showToast(newVal ? '已開啟：自動隱藏 Shorts 短片' : '已關閉：顯示 Shorts 短片');
-      };
+      });
     }
 
     const onlyLiveBtn = container.querySelector('#yt-org-btn-only-live');
     if (onlyLiveBtn) {
-      onlyLiveBtn.onclick = async () => {
+      onlyLiveBtn.addEventListener('click', async () => {
         const newVal = !cachedSettings.onlyLive;
         cachedSettings.onlyLive = newVal;
-        await YTFolderStorage.updateSettings({ onlyLive: newVal });
-        onlyLiveBtn.classList.toggle('active', newVal);
-        onlyLiveBtn.innerHTML = `<span>${newVal ? '🔴 僅顯示直播' : '📡 僅看直播'}</span>`;
+        await updateLocalSettingsWithEchoSuppression({ onlyLive: newVal });
+        updateFeedToggleButtonsUI();
         applyFeedFilters();
         showToast(newVal ? '已開啟：僅顯示直播中節目' : '已關閉：顯示所有影片');
-      };
+      });
     }
   }
 
@@ -1136,11 +1444,158 @@
 
   let feedMutationDebounceTimer = null;
   function setupFeedObserver(gridContainer) {
+    if (!gridContainer) return;
+    const contentsEl = gridContainer.querySelector('#contents') || gridContainer.querySelector('#primary') || gridContainer;
+    cachedFeedContentsEl = contentsEl;
+    if (feedObserver && observedFeedContentsEl === contentsEl) {
+      return;
+    }
     if (feedObserver) {
       feedObserver.disconnect();
     }
-    const contentsEl = gridContainer.querySelector('#contents') || gridContainer.querySelector('#primary') || gridContainer;
-    feedObserver = new MutationObserver(() => {
+    observedFeedContentsEl = contentsEl;
+    continuationCacheDirty = true;
+
+    const videoCardSelector = YT_DOM_SELECTORS.videoCards.join(', ');
+    const shelfSelector = YT_DOM_SELECTORS.shelfSections.join(', ');
+    const continuationSelector = YT_DOM_SELECTORS.continuation.join(', ');
+
+    feedObserver = new MutationObserver((mutations) => {
+      let addedCardInBatch = false;
+      let hasRelevantChange = false;
+
+      if (Array.isArray(mutations)) {
+        for (let i = 0; i < mutations.length; i++) {
+          const m = mutations[i];
+          if (!m) continue;
+
+          if (m.addedNodes && m.addedNodes.length > 0) {
+            for (let j = 0; j < m.addedNodes.length; j++) {
+              const node = m.addedNodes[j];
+              if (!node || (node.nodeType && node.nodeType !== 1)) continue;
+              if (node.id && String(node.id).startsWith('yt-org-')) continue;
+
+              if (node.tagName === 'YTD-RICH-GRID-ROW' && node.children && node.children.length > 0) {
+                const rowContainer = (node.children.length === 1 && node.children[0].id === 'contents' && node.children[0].children)
+                  ? node.children[0]
+                  : node;
+                let allDirectCards = rowContainer.children.length > 0;
+                for (let k = 0; k < rowContainer.children.length; k++) {
+                  const child = rowContainer.children[k];
+                  if (child.tagName === 'YTD-RICH-ITEM-RENDERER' || child.tagName === 'YTD-GRID-VIDEO-RENDERER') {
+                    pendingFeedCards.add(child);
+                    addedCardInBatch = true;
+                    hasRelevantChange = true;
+                  } else {
+                    allDirectCards = false;
+                  }
+                }
+                if (!allDirectCards && typeof node.querySelectorAll === 'function') {
+                  const innerShelves = node.querySelectorAll(shelfSelector);
+                  for (let k = 0; k < innerShelves.length; k++) {
+                    pendingShelfSections.add(innerShelves[k]);
+                    hasRelevantChange = true;
+                  }
+                  const innerCards = node.querySelectorAll(videoCardSelector);
+                  for (let k = 0; k < innerCards.length; k++) {
+                    pendingFeedCards.add(innerCards[k]);
+                    addedCardInBatch = true;
+                    hasRelevantChange = true;
+                  }
+                }
+              } else if (typeof node.matches === 'function' && node.matches(videoCardSelector)) {
+                pendingFeedCards.add(node);
+                addedCardInBatch = true;
+                hasRelevantChange = true;
+              } else if (typeof node.matches === 'function' && node.matches(shelfSelector)) {
+                pendingShelfSections.add(node);
+                hasRelevantChange = true;
+                if (typeof node.querySelectorAll === 'function') {
+                  const innerCards = node.querySelectorAll(videoCardSelector);
+                  for (let k = 0; k < innerCards.length; k++) {
+                    pendingFeedCards.add(innerCards[k]);
+                    addedCardInBatch = true;
+                  }
+                }
+              } else if (typeof node.matches === 'function' && node.matches(continuationSelector)) {
+                continuationCacheDirty = true;
+                cachedScopedContinuation = node;
+                hasRelevantChange = true;
+              } else if (typeof node.querySelectorAll === 'function') {
+                const innerShelves = node.querySelectorAll(shelfSelector);
+                for (let k = 0; k < innerShelves.length; k++) {
+                  pendingShelfSections.add(innerShelves[k]);
+                  hasRelevantChange = true;
+                }
+                const innerCards = node.querySelectorAll(videoCardSelector);
+                for (let k = 0; k < innerCards.length; k++) {
+                  pendingFeedCards.add(innerCards[k]);
+                  addedCardInBatch = true;
+                  hasRelevantChange = true;
+                }
+                if (!hasRelevantChange && typeof node.querySelector === 'function' && node.querySelector(continuationSelector)) {
+                  continuationCacheDirty = true;
+                  cachedScopedContinuation = null;
+                  hasRelevantChange = true;
+                }
+              }
+            }
+          }
+
+          if (m.removedNodes && m.removedNodes.length > 0) {
+            for (let j = 0; j < m.removedNodes.length; j++) {
+              const node = m.removedNodes[j];
+              if (!node || (node.nodeType && node.nodeType !== 1)) continue;
+              if (node.id && String(node.id).startsWith('yt-org-')) continue;
+              if (node === cachedScopedContinuation || (typeof node.matches === 'function' && node.matches(continuationSelector))) {
+                continuationCacheDirty = true;
+                cachedScopedContinuation = null;
+                hasRelevantChange = true;
+              }
+              if (
+                (typeof node.matches === 'function' && node.matches(videoCardSelector)) ||
+                (typeof node.querySelector === 'function' && node.querySelector(videoCardSelector))
+              ) {
+                needsVisibleRecount = true;
+                hasRelevantChange = true;
+              }
+            }
+          }
+
+          if (m.target === observedFeedContentsEl) continue;
+
+          const isOwnUiMutation = findClosestMatchingAncestor(
+            m.target,
+            '#yt-org-feed-pump-status, #yt-org-feed-empty-state, #yt-org-feed-filter-container'
+          );
+          if (isOwnUiMutation) continue;
+
+          const hostCard = findClosestMatchingAncestor(m.target, videoCardSelector);
+          if (hostCard) {
+            const st = cardEvalCache.get(hostCard);
+            if (st) {
+              st.filterKey = '';
+              st.isWatched = undefined;
+              st.durationSec = undefined;
+              st.isShort = undefined;
+              st.isLive = undefined;
+              st.searchText = undefined;
+            }
+            pendingFeedCards.add(hostCard);
+            hasRelevantChange = true;
+          }
+        }
+      } else {
+        // Fallback if a mock invokes observer with no MutationRecord list
+        needsVisibleRecount = true;
+        hasRelevantChange = true;
+      }
+
+      if (addedCardInBatch) {
+        lastFeedBatchAddedAt = Date.now();
+      }
+
+      if (!hasRelevantChange) return;
       if (feedMutationDebounceTimer) return;
       feedMutationDebounceTimer = setTimeout(() => {
         feedMutationDebounceTimer = null;
@@ -1150,20 +1605,72 @@
     feedObserver.observe(contentsEl, { childList: true, subtree: true });
   }
 
-  function getCardVideoHref(card) {
-    if (!card || typeof card.querySelector !== 'function') return '';
-    const linkEl = card.querySelector('a#thumbnail[href], a#video-title-link[href], a#video-title[href], a[href*="/watch?v="], a[href*="/shorts/"]');
-    return linkEl ? (linkEl.getAttribute('href') || '') : '';
+  function getCardVideoHref(card, prequeriedAnchors) {
+    if (!card) return '';
+    const anchors = prequeriedAnchors || (typeof card.querySelectorAll === 'function' ? card.querySelectorAll('a') : null);
+    if (anchors) {
+      let fallbackHref = '';
+      for (let i = 0; i < anchors.length; i++) {
+        const a = anchors[i];
+        const href = a.getAttribute('href') || '';
+        if (!href) continue;
+        if (a.id === 'thumbnail' || a.id === 'video-title-link' || a.id === 'video-title') {
+          return href;
+        }
+        if (!fallbackHref && (href.includes('/watch?v=') || href.includes('/shorts/'))) {
+          fallbackHref = href;
+        }
+      }
+      return fallbackHref;
+    }
+    if (typeof card.querySelector === 'function') {
+      const linkEl = card.querySelector('a#thumbnail[href], a#video-title-link[href], a#video-title[href], a[href*="/watch?v="], a[href*="/shorts/"]');
+      return linkEl ? (linkEl.getAttribute('href') || '') : '';
+    }
+    return '';
+  }
+
+  function getCardEvalState(card, currentHref) {
+    let state = cardEvalCache.get(card);
+    if (!state) {
+      state = {
+        href: currentHref || '',
+        authorMeta: null,
+        authorPending: false,
+        isShort: undefined,
+        isLive: undefined,
+        isWatched: undefined,
+        durationSec: undefined,
+        searchText: undefined,
+        filterKey: '',
+        hidden: false,
+        countedInVisible: false
+      };
+      cardEvalCache.set(card, state);
+    } else if (currentHref && state.href && state.href !== currentHref) {
+      // Polymer recycled this card element for a different video
+      state.href = currentHref;
+      state.authorMeta = null;
+      state.authorPending = false;
+      state.isShort = undefined;
+      state.isLive = undefined;
+      state.isWatched = undefined;
+      state.durationSec = undefined;
+      state.searchText = undefined;
+      state.filterKey = '';
+    } else if (currentHref && !state.href) {
+      state.href = currentHref;
+      state.filterKey = '';
+    }
+    return state;
   }
 
   function parseVideoDurationSeconds(card, currentHref) {
     if (!card || typeof card.querySelectorAll !== 'function') return -1;
     const href = currentHref !== undefined ? currentHref : getCardVideoHref(card);
-    if (card.dataset && href && card.dataset.ytOrgHref === href && card.dataset.ytOrgDurationSec !== undefined) {
-      const cachedSec = parseInt(card.dataset.ytOrgDurationSec, 10);
-      if (!Number.isNaN(cachedSec) && cachedSec >= 0) {
-        return cachedSec;
-      }
+    const state = getCardEvalState(card, href);
+    if (typeof state.durationSec === 'number' && state.durationSec >= 0) {
+      return state.durationSec;
     }
 
     const badges = card.querySelectorAll(
@@ -1177,57 +1684,76 @@
         const sec = parts.length === 3
           ? parts[0] * 3600 + parts[1] * 60 + parts[2]
           : parts[0] * 60 + parts[1];
-        if (card.dataset && href) {
-          card.dataset.ytOrgHref = href;
-          card.dataset.ytOrgDurationSec = String(sec);
-        }
+        state.durationSec = sec;
         return sec;
       }
     }
     return -1;
   }
 
-  const DATASET_UNIT_SEP = '\u001f';
+  function isDefaultAuthorAnchor(a, card, rawHref) {
+    if (a.id === 'avatar-link') return true;
+    const hasChannelHref = Boolean(rawHref && (rawHref.includes('/@') || rawHref.includes('/channel/')));
+    let cur = a.parentElement;
+    while (cur && cur !== card) {
+      const tag = cur.tagName;
+      if (tag === 'YTD-CHANNEL-NAME' || tag === 'YT-DECORATED-AVATAR-VIEW-MODEL') {
+        return true;
+      }
+      if (cur.id === 'channel-name' || cur.id === 'avatar-container') {
+        return true;
+      }
+      if (
+        hasChannelHref &&
+        (tag === 'YT-CONTENT-METADATA-VIEW-MODEL' ||
+         tag === 'YT-LOCKUP-METADATA-VIEW-MODEL' ||
+         tag === 'YT-AVATAR-STACK-VIEW-MODEL')
+      ) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
 
-  function getCardAuthorMetadata(card, currentHref, authorSelector) {
-    if (
-      card &&
-      card.dataset &&
-      currentHref &&
-      card.dataset.ytOrgHref === currentHref &&
-      card.dataset.ytOrgAuthorsCached === '1'
-    ) {
-      return {
-        handles: card.dataset.ytOrgAuthorHandles ? card.dataset.ytOrgAuthorHandles.split(DATASET_UNIT_SEP) : [],
-        ids: card.dataset.ytOrgAuthorIds ? card.dataset.ytOrgAuthorIds.split(DATASET_UNIT_SEP) : [],
-        names: card.dataset.ytOrgAuthorNames ? card.dataset.ytOrgAuthorNames.split(DATASET_UNIT_SEP) : [],
-        rawParts: card.dataset.ytOrgAuthorRaw ? card.dataset.ytOrgAuthorRaw.split(DATASET_UNIT_SEP) : []
-      };
+  function getCardAuthorMetadata(card, currentHref, authorSelector, prequeriedAnchors) {
+    if (!card || typeof card.querySelectorAll !== 'function') {
+      return { handles: [], ids: [], names: [], rawParts: [] };
+    }
+    const href = currentHref !== undefined ? currentHref : getCardVideoHref(card, prequeriedAnchors);
+    const state = getCardEvalState(card, href);
+    if (state.authorMeta && !state.authorPending) {
+      return state.authorMeta;
     }
 
     const handles = [];
     const ids = [];
     const names = [];
     const rawParts = [];
-    const channelLinks = (card && typeof card.querySelectorAll === 'function')
-      ? card.querySelectorAll(authorSelector)
-      : [];
+    const allAnchors = prequeriedAnchors || card.querySelectorAll('a');
+    const useCustomMatcher = Boolean(authorSelector && authorSelector !== YT_DOM_SELECTORS.authorLinks.join(', '));
 
-    for (const link of channelLinks) {
+    for (let i = 0; i < allAnchors.length; i++) {
+      const link = allAnchors[i];
       const rawHref = (link.getAttribute('href') || '').replace(/\u001f/g, '');
+      const isAuthor = useCustomMatcher
+        ? (typeof link.matches !== 'function' || link.matches(authorSelector))
+        : isDefaultAuthorAnchor(link, card, rawHref);
+      if (!isAuthor) continue;
+
       const rawText = (link.textContent || '').replace(/\u001f/g, ' ').trim();
       if (rawText) rawParts.push(rawText);
       if (rawHref) rawParts.push(rawHref);
 
-      const href = rawHref.toLowerCase();
+      const lowerHref = rawHref.toLowerCase();
       const text = rawText.toLowerCase();
 
-      const handleMatch = href.match(/\/@([^\/\?]+)/);
+      const handleMatch = lowerHref.match(/\/@([^\/\?]+)/);
       if (handleMatch && handleMatch[1]) {
         handles.push(handleMatch[1]);
       }
 
-      const idMatch = href.match(/\/channel\/([^\/\?]+)/);
+      const idMatch = lowerHref.match(/\/channel\/([^\/\?]+)/);
       if (idMatch && idMatch[1]) {
         ids.push(idMatch[1]);
       }
@@ -1237,377 +1763,598 @@
       }
     }
 
-    if (card && card.dataset && currentHref && (handles.length > 0 || ids.length > 0 || names.length > 0)) {
-      card.dataset.ytOrgHref = currentHref;
-      card.dataset.ytOrgAuthorsCached = '1';
-      card.dataset.ytOrgAuthorHandles = handles.join(DATASET_UNIT_SEP);
-      card.dataset.ytOrgAuthorIds = ids.join(DATASET_UNIT_SEP);
-      card.dataset.ytOrgAuthorNames = names.join(DATASET_UNIT_SEP);
-      card.dataset.ytOrgAuthorRaw = rawParts.join(DATASET_UNIT_SEP);
+    const meta = { handles, ids, names, rawParts };
+    if (handles.length > 0 || ids.length > 0 || names.length > 0) {
+      state.authorMeta = meta;
+      state.authorPending = false;
     }
-
-    return { handles, ids, names, rawParts };
+    return meta;
   }
 
-  function applyFeedFilters() {
-    if (isApplyingFilter) return;
-    isApplyingFilter = true;
+  function syncGridRowVisibility(row) {
+    if (!row) return;
+    let childCards = null;
+    if (row.children && row.children.length > 0) {
+      const rowContainer = (row.children.length === 1 && row.children[0].id === 'contents' && row.children[0].children)
+        ? row.children[0]
+        : row;
+      let allDirectCards = rowContainer.children.length > 0;
+      for (let i = 0; i < rowContainer.children.length; i++) {
+        const tag = rowContainer.children[i].tagName;
+        if (tag !== 'YTD-RICH-ITEM-RENDERER' && tag !== 'YTD-GRID-VIDEO-RENDERER') {
+          allDirectCards = false;
+          break;
+        }
+      }
+      if (allDirectCards) {
+        childCards = rowContainer.children;
+      }
+    }
+    if (!childCards) {
+      if (typeof row.querySelectorAll !== 'function') return;
+      childCards = row.querySelectorAll(YT_DOM_SELECTORS.videoCards.join(', '));
+    }
+    if (!childCards || childCards.length === 0) {
+      row.classList.remove('yt-org-empty-row');
+      return;
+    }
+    let allHidden = true;
+    for (let i = 0; i < childCards.length; i++) {
+      if (!childCards[i].classList.contains('yt-org-card-hidden')) {
+        allHidden = false;
+        break;
+      }
+    }
+    row.classList.toggle('yt-org-empty-row', allHidden);
+  }
+
+  function ensureCachedFeedFilterSets() {
+    const selKey = Array.from(selectedFilterFolderIds).sort().join(',');
+    const muteKey = Array.from(mutedFilterFolderIds).sort().join(',');
+    const filterSetKey = `${dataRevision}|${activeFilterFolderId}|${selKey}|${muteKey}`;
+
+    if (cachedFeedFilterSets.key === filterSetKey) {
+      return cachedFeedFilterSets;
+    }
+
+    const allowedIds = new Set();
+    const allowedHandles = new Set();
+    const allowedNames = new Set();
+
+    const activeFolders = [];
+    if (selectedFilterFolderIds.size > 0) {
+      selectedFilterFolderIds.forEach(fid => {
+        const folder = cachedFolderById.get(fid);
+        if (folder) activeFolders.push(folder);
+      });
+    } else if (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
+      const folder = cachedFolderById.get(activeFilterFolderId);
+      if (folder) activeFolders.push(folder);
+    }
+
+    const isFiltering = activeFolders.length > 0;
+    if (isFiltering) {
+      activeFolders.forEach(folder => {
+        if (Array.isArray(folder.channels)) {
+          folder.channels.forEach(chId => {
+            const rawLower = String(chId).toLowerCase();
+            allowedIds.add(rawLower);
+            if (rawLower.startsWith('@')) {
+              allowedHandles.add(rawLower.slice(1));
+            }
+            const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
+            if (ch) {
+              if (ch.id) allowedIds.add(String(ch.id).toLowerCase());
+              if (ch.handle) allowedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
+              if (ch.name) allowedNames.add(ch.name.toLowerCase().trim());
+            }
+          });
+        }
+      });
+    }
+
+    const mutedIds = new Set();
+    const mutedHandles = new Set();
+    const mutedNames = new Set();
+    if (mutedFilterFolderIds.size > 0) {
+      mutedFilterFolderIds.forEach(fid => {
+        const f = cachedFolderById.get(fid);
+        if (f && Array.isArray(f.channels)) {
+          f.channels.forEach(chId => {
+            const rawLower = String(chId).toLowerCase();
+            mutedIds.add(rawLower);
+            if (rawLower.startsWith('@')) {
+              mutedHandles.add(rawLower.slice(1));
+            }
+            const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
+            if (ch) {
+              if (ch.id) mutedIds.add(String(ch.id).toLowerCase());
+              if (ch.handle) mutedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
+              if (ch.name) mutedNames.add(ch.name.toLowerCase().trim());
+            }
+          });
+        }
+      });
+    }
+
+    cachedFeedFilterSets = {
+      key: filterSetKey,
+      isFiltering,
+      allowedIds,
+      allowedHandles,
+      allowedNames,
+      mutedIds,
+      mutedHandles,
+      mutedNames
+    };
+    return cachedFeedFilterSets;
+  }
+
+  function hasHiddenShelfAncestor(card) {
+    let cur = card ? card.parentElement : null;
+    while (cur && cur !== observedFeedContentsEl && cur !== lastAppliedFeedRoot) {
+      if (cur.classList && cur.classList.contains('yt-org-hidden-shelf')) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function findParentGridRowFast(card, gridRowSelector) {
+    const p = card ? card.parentElement : null;
+    if (!p) return null;
+    if (p.tagName === 'YTD-RICH-GRID-ROW') return p;
+    if (p.id === 'contents' && p.parentElement && p.parentElement.tagName === 'YTD-RICH-GRID-ROW') {
+      return p.parentElement;
+    }
+    return findClosestMatchingAncestor(card, gridRowSelector);
+  }
+
+  function evaluateSingleCard(card, ctx) {
+    const {
+      isFiltering,
+      allowedIds,
+      allowedHandles,
+      allowedNames,
+      hasMuted,
+      mutedIds,
+      mutedHandles,
+      mutedNames,
+      hideWatched,
+      hideShorts,
+      onlyLive,
+      durationFilter,
+      searchQuery,
+      authorSelector,
+      fullFilterStateKey,
+      allFiltersInactive
+    } = ctx;
+
+    // Hidden shelf isolation: inspect parentElement ancestor ONLY (never card itself)
+    const inHiddenShelf = hasHiddenShelfAncestor(card);
+    const existingState = cardEvalCache.get(card);
+    const wasCounted = existingState ? Boolean(existingState.countedInVisible) : false;
+
+    if (inHiddenShelf) {
+      const state = existingState || getCardEvalState(card, '');
+      card.classList.add('yt-org-card-hidden');
+      state.filterKey = '';
+      state.hidden = true;
+      state.countedInVisible = false;
+      return { wasCounted, nowCounted: false, visibilityChanged: wasCounted !== false };
+    }
+
+    const anchors = (!existingState || existingState.authorPending || existingState.filterKey !== fullFilterStateKey) &&
+      typeof card.querySelectorAll === 'function'
+      ? card.querySelectorAll('a')
+      : null;
+    const currentHref = anchors ? getCardVideoHref(card, anchors) : getCardVideoHref(card);
+    const state = getCardEvalState(card, currentHref);
+
+    if (allFiltersInactive) {
+      card.classList.remove(
+        'yt-org-hidden',
+        'yt-org-hidden-card',
+        'yt-org-card-hidden',
+        'yt-org-hidden-watched',
+        'yt-org-hidden-shorts',
+        'yt-org-hidden-nonlive',
+        'yt-org-hidden-live',
+        'yt-org-hidden-duration',
+        'yt-org-hidden-search'
+      );
+      state.authorPending = false;
+      state.filterKey = fullFilterStateKey;
+      state.hidden = false;
+      state.countedInVisible = true;
+      return { wasCounted, nowCounted: true, visibilityChanged: wasCounted !== true };
+    }
+
+    if (state.filterKey === fullFilterStateKey && !state.authorPending) {
+      const nowCounted = !state.hidden;
+      state.countedInVisible = nowCounted;
+      return { wasCounted, nowCounted, visibilityChanged: wasCounted !== nowCounted };
+    }
+
+    // 1. Hide Watched Check (cached)
+    let isHiddenWatched = false;
+    if (hideWatched) {
+      if (state.isWatched === undefined) {
+        state.isWatched = Boolean(card.querySelector(
+          'ytd-thumbnail-overlay-resume-playback-renderer, #progress, [class*="resume-playback"], yt-thumbnail-overlay-progress-bar-view-model'
+        ));
+      }
+      isHiddenWatched = state.isWatched;
+    }
+    card.classList.toggle('yt-org-hidden-watched', isHiddenWatched);
+
+    // 2. Hide Shorts Check (cached)
+    let isHiddenShorts = false;
+    if (hideShorts) {
+      if (state.isShort === undefined) {
+        state.isShort = Boolean(
+          card.querySelector('a[href*="/shorts/"], yt-thumbnail-overlay-badge-view-model [aria-label*="Shorts"], yt-icon[type="shorts"]') ||
+          (typeof card.closest === 'function' && card.closest('ytd-rich-shelf-renderer[is-shorts], ytd-reel-shelf-renderer'))
+        );
+      }
+      isHiddenShorts = state.isShort;
+    }
+    card.classList.toggle('yt-org-hidden-shorts', isHiddenShorts);
+
+    // 3. Only Live Check (cached)
+    let isHiddenNonLive = false;
+    if (onlyLive) {
+      if (state.isLive === undefined) {
+        let isLiveCard = false;
+        if (card.querySelector('.badge-style-type-live-now, [badge-style="BADGE_STYLE_TYPE_LIVE_NOW"], [aria-label*="LIVE"], [aria-label*="直播"]')) {
+          isLiveCard = true;
+        } else {
+          const liveBadges = card.querySelectorAll('.badge, ytd-badge-supported-renderer, .yt-badge, yt-thumbnail-badge-view-model');
+          for (let i = 0; i < liveBadges.length; i++) {
+            const t = (liveBadges[i].textContent || '').trim().toUpperCase();
+            if (t.includes('LIVE') || t.includes('直播')) {
+              isLiveCard = true;
+              break;
+            }
+          }
+        }
+        state.isLive = isLiveCard;
+      }
+      isHiddenNonLive = !state.isLive;
+    }
+    card.classList.toggle('yt-org-hidden-nonlive', isHiddenNonLive);
+
+    // 4. Folder Channel Filter & Focus Mute Check + Pending-Author Guard
+    let authorMeta = null;
+    let matchedMute = false;
+    let matchedAllowed = false;
+    let isAuthorPending = false;
+
+    if (hasMuted || isFiltering) {
+      authorMeta = getCardAuthorMetadata(card, currentHref, authorSelector, anchors);
+      const hasAnyAuthorSignal =
+        authorMeta.handles.length > 0 ||
+        authorMeta.ids.length > 0 ||
+        authorMeta.names.length > 0;
+
+      if (!hasAnyAuthorSignal) {
+        isAuthorPending = true;
+      } else {
+        if (hasMuted) {
+          matchedMute =
+            authorMeta.handles.some(h => mutedHandles.has(h)) ||
+            authorMeta.ids.some(cid => mutedIds.has(cid)) ||
+            authorMeta.names.some(text => mutedNames.has(text));
+        }
+        if (!matchedMute && isFiltering) {
+          matchedAllowed =
+            authorMeta.handles.some(h => allowedHandles.has(h)) ||
+            authorMeta.ids.some(cid => allowedIds.has(cid)) ||
+            authorMeta.names.some(text => allowedNames.has(text));
+        }
+      }
+    }
+
+    if (isAuthorPending) {
+      card.classList.add('yt-org-hidden', 'yt-org-card-hidden');
+      state.authorPending = true;
+      // Do NOT stamp state.filterKey so late Polymer hydration re-evaluates this card
+      state.hidden = true;
+      state.countedInVisible = false;
+      return { wasCounted, nowCounted: false, visibilityChanged: wasCounted !== false };
+    }
+
+    state.authorPending = false;
+    const isHiddenFolder = matchedMute || (isFiltering && !matchedAllowed);
+    card.classList.toggle('yt-org-hidden', isHiddenFolder);
+
+    // 5a. Duration Filter Check
+    let isHiddenDuration = false;
+    if (durationFilter !== 'all') {
+      const durationSec = parseVideoDurationSeconds(card, currentHref);
+      let isDurationMatch = false;
+      if (durationFilter === 'short') {
+        isDurationMatch = durationSec >= 0 && durationSec < 300;
+      } else if (durationFilter === 'medium') {
+        isDurationMatch = durationSec >= 300 && durationSec <= 1200;
+      } else if (durationFilter === 'long') {
+        isDurationMatch = durationSec > 1200;
+      }
+      isHiddenDuration = !isDurationMatch;
+    }
+    card.classList.toggle('yt-org-hidden-duration', isHiddenDuration);
+
+    // 5b. In-Feed Search Filter Check
+    let isHiddenSearch = false;
+    if (searchQuery.length > 0) {
+      let searchText = state.searchText || '';
+      if (!searchText) {
+        const titleEl = card.querySelector('#video-title, #video-title-link, h3 a, .yt-lockup-metadata-view-model__title');
+        const titleText = (titleEl?.textContent || titleEl?.getAttribute?.('title') || '').trim();
+        if (!authorMeta) {
+          authorMeta = getCardAuthorMetadata(card, currentHref, authorSelector, anchors);
+        }
+        searchText = `${titleText} ${authorMeta.rawParts.join(' ')}`.toLowerCase();
+        if (searchText.trim()) {
+          state.searchText = searchText;
+        }
+      }
+      isHiddenSearch = !searchText.includes(searchQuery);
+    }
+    card.classList.toggle('yt-org-hidden-search', isHiddenSearch);
+
+    const nowHidden =
+      isHiddenFolder ||
+      isHiddenWatched ||
+      isHiddenShorts ||
+      isHiddenNonLive ||
+      isHiddenDuration ||
+      isHiddenSearch ||
+      card.classList.contains('yt-org-hidden-card') ||
+      card.classList.contains('yt-org-hidden-live');
+
+    card.classList.toggle('yt-org-card-hidden', nowHidden);
+    state.filterKey = fullFilterStateKey;
+    state.hidden = nowHidden;
+    const nowCounted = !nowHidden;
+    state.countedInVisible = nowCounted;
+    return { wasCounted, nowCounted, visibilityChanged: wasCounted !== nowCounted };
+  }
+
+  function runApplyFeedFiltersNow(options) {
+    const forceFull = Boolean(options && options.forceFull);
+    const feedRoot = getActiveSubscriptionsFeedRoot() || document;
+    const filterSets = ensureCachedFeedFilterSets();
+    const {
+      isFiltering,
+      allowedIds,
+      allowedHandles,
+      allowedNames,
+      mutedIds,
+      mutedHandles,
+      mutedNames
+    } = filterSets;
+
+    const hideWatched = Boolean(cachedSettings.hideWatched);
+    const hideShorts = Boolean(cachedSettings.hideShorts);
+    const onlyLive = Boolean(cachedSettings.onlyLive);
+    const hasMuted = mutedFilterFolderIds.size > 0;
+    const allFiltersInactive = !isFiltering && !hasMuted &&
+      !hideWatched && !hideShorts && !onlyLive &&
+      feedDurationFilter === 'all' && !feedSearchQuery;
+
+    const fullFilterStateKey = `${filterSets.key}|${hideWatched ? 1 : 0}|${hideShorts ? 1 : 0}|${onlyLive ? 1 : 0}|${feedDurationFilter}|${feedSearchQuery}`;
+    const shouldHideShelves = isFiltering || hideShorts;
+    const authorSelector = YT_DOM_SELECTORS.authorLinks.join(', ');
+
+    const evalCtx = {
+      isFiltering,
+      allowedIds,
+      allowedHandles,
+      allowedNames,
+      hasMuted,
+      mutedIds,
+      mutedHandles,
+      mutedNames,
+      hideWatched,
+      hideShorts,
+      onlyLive,
+      durationFilter: feedDurationFilter,
+      searchQuery: feedSearchQuery,
+      authorSelector,
+      fullFilterStateKey,
+      allFiltersInactive
+    };
+
+    const canRunIncremental =
+      hasCompletedInitialFullPass &&
+      !forceFull &&
+      !needsVisibleRecount &&
+      feedRoot === lastAppliedFeedRoot &&
+      fullFilterStateKey === lastAppliedFilterStateKey;
+
+    if (canRunIncremental) {
+      const shelvesToProcess = Array.from(pendingShelfSections);
+      pendingShelfSections.clear();
+      const cardsToProcess = Array.from(pendingFeedCards);
+      pendingFeedCards.clear();
+
+      for (let i = 0; i < shelvesToProcess.length; i++) {
+        const shelf = shelvesToProcess[i];
+        if (!shelf || shelf.isConnected === false) continue;
+        const wasHiddenShelf = shelf.classList.contains('yt-org-hidden-shelf');
+        shelf.classList.toggle('yt-org-hidden-shelf', shouldHideShelves);
+        if (wasHiddenShelf !== shouldHideShelves && typeof shelf.querySelectorAll === 'function') {
+          const innerCards = shelf.querySelectorAll(YT_DOM_SELECTORS.videoCards.join(', '));
+          for (let j = 0; j < innerCards.length; j++) {
+            cardsToProcess.push(innerCards[j]);
+          }
+        }
+      }
+
+      const dirtyRows = new Set();
+      const seenCards = new Set();
+      const gridRowSelector = YT_DOM_SELECTORS.gridRow.join(', ');
+
+      for (let i = 0; i < cardsToProcess.length; i++) {
+        const card = cardsToProcess[i];
+        if (!card || seenCards.has(card)) continue;
+        seenCards.add(card);
+        if (card.isConnected === false) continue;
+        if (feedRoot !== document && typeof feedRoot.contains === 'function' && !feedRoot.contains(card)) {
+          continue;
+        }
+
+        const hadState = cardEvalCache.has(card);
+        const res = evaluateSingleCard(card, evalCtx);
+        if (res.wasCounted && !res.nowCounted) {
+          currentVisibleCardCount = Math.max(0, currentVisibleCardCount - 1);
+        } else if (!res.wasCounted && res.nowCounted) {
+          currentVisibleCardCount++;
+        }
+
+        if (res.visibilityChanged || !hadState) {
+          const row = findParentGridRowFast(card, gridRowSelector);
+          if (row) dirtyRows.add(row);
+        }
+      }
+
+      dirtyRows.forEach(row => syncGridRowVisibility(row));
+
+      if (allFiltersInactive) {
+        teardownFeedPump();
+      } else {
+        onFeedFilterPassCompleted(currentVisibleCardCount, feedRoot);
+      }
+      handleFeedEmptyState(currentVisibleCardCount, isFiltering || hasMuted, feedRoot);
+      return;
+    }
+
+    // Full pass (initial load, filter key change, forced refresh, or removed cards recount)
+    pendingShelfSections.clear();
+    pendingFeedCards.clear();
+    continuationCacheDirty = true;
+
+    const shelfSections = feedRoot.querySelectorAll(YT_DOM_SELECTORS.shelfSections.join(', '));
+    for (let i = 0; i < shelfSections.length; i++) {
+      shelfSections[i].classList.toggle('yt-org-hidden-shelf', shouldHideShelves);
+    }
+
+    const videoCards = feedRoot.querySelectorAll(YT_DOM_SELECTORS.videoCards.join(', '));
+    let visibleCardsCount = 0;
+    for (let i = 0; i < videoCards.length; i++) {
+      const res = evaluateSingleCard(videoCards[i], evalCtx);
+      if (res.nowCounted) {
+        visibleCardsCount++;
+      }
+    }
+
+    const gridRows = feedRoot.querySelectorAll(YT_DOM_SELECTORS.gridRow.join(', '));
+    if (allFiltersInactive) {
+      for (let i = 0; i < gridRows.length; i++) {
+        gridRows[i].classList.remove('yt-org-empty-row');
+      }
+    } else {
+      for (let i = 0; i < gridRows.length; i++) {
+        syncGridRowVisibility(gridRows[i]);
+      }
+    }
+
+    currentVisibleCardCount = visibleCardsCount;
+    lastAppliedFilterStateKey = fullFilterStateKey;
+    lastAppliedFeedRoot = feedRoot;
+    hasCompletedInitialFullPass = true;
+    needsVisibleRecount = false;
+
+    if (allFiltersInactive) {
+      teardownFeedPump();
+    } else {
+      onFeedFilterPassCompleted(currentVisibleCardCount, feedRoot);
+    }
+    handleFeedEmptyState(currentVisibleCardCount, isFiltering || hasMuted, feedRoot);
+  }
+
+  function applyFeedFilters(options) {
+    if (options && options.forceFull) {
+      pendingApplyFilterForce = true;
+    }
+    if (isApplyingFilter) {
+      reapplyFilterAfterCurrent = true;
+      return;
+    }
+    if (isFilterRafScheduled) {
+      return;
+    }
+    isFilterRafScheduled = true;
 
     requestAnimationFrame(() => {
+      isFilterRafScheduled = false;
+      isApplyingFilter = true;
+      const forceFull = pendingApplyFilterForce;
+      pendingApplyFilterForce = false;
       try {
-        const feedRoot = document.querySelector(YT_DOM_SELECTORS.feedRoot.join(', ')) ||
-                         document;
-        const videoCards = feedRoot.querySelectorAll(
-          YT_DOM_SELECTORS.videoCards.join(', ')
-        );
-
-        const selKey = Array.from(selectedFilterFolderIds).sort().join(',');
-        const muteKey = Array.from(mutedFilterFolderIds).sort().join(',');
-        const filterSetKey = `${dataRevision}|${activeFilterFolderId}|${selKey}|${muteKey}`;
-
-        if (cachedFeedFilterSets.key !== filterSetKey) {
-          const allowedIds = new Set();
-          const allowedHandles = new Set();
-          const allowedNames = new Set();
-
-          const activeFolders = [];
-          if (selectedFilterFolderIds.size > 0) {
-            selectedFilterFolderIds.forEach(fid => {
-              const folder = cachedFolderById.get(fid);
-              if (folder) activeFolders.push(folder);
-            });
-          } else if (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
-            const folder = cachedFolderById.get(activeFilterFolderId);
-            if (folder) activeFolders.push(folder);
-          }
-
-          const isFiltering = activeFolders.length > 0;
-          if (isFiltering) {
-            activeFolders.forEach(folder => {
-              if (Array.isArray(folder.channels)) {
-                folder.channels.forEach(chId => {
-                  const rawLower = String(chId).toLowerCase();
-                  allowedIds.add(rawLower);
-                  if (rawLower.startsWith('@')) {
-                    allowedHandles.add(rawLower.slice(1));
-                  }
-                  const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
-                  if (ch) {
-                    if (ch.id) {
-                      allowedIds.add(String(ch.id).toLowerCase());
-                    }
-                    if (ch.handle) {
-                      allowedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
-                    }
-                    if (ch.name) {
-                      allowedNames.add(ch.name.toLowerCase().trim());
-                    }
-                  }
-                });
-              }
-            });
-          }
-
-          // Gather Focus Mute sets
-          const mutedIds = new Set();
-          const mutedHandles = new Set();
-          const mutedNames = new Set();
-          if (mutedFilterFolderIds.size > 0) {
-            mutedFilterFolderIds.forEach(fid => {
-              const f = cachedFolderById.get(fid);
-              if (f && Array.isArray(f.channels)) {
-                f.channels.forEach(chId => {
-                  const rawLower = String(chId).toLowerCase();
-                  mutedIds.add(rawLower);
-                  if (rawLower.startsWith('@')) {
-                    mutedHandles.add(rawLower.slice(1));
-                  }
-                  const ch = cachedChannels[chId] || cachedChannelByToken.get(rawLower);
-                  if (ch) {
-                    if (ch.id) mutedIds.add(String(ch.id).toLowerCase());
-                    if (ch.handle) mutedHandles.add(ch.handle.toLowerCase().replace(/^@/, ''));
-                    if (ch.name) mutedNames.add(ch.name.toLowerCase().trim());
-                  }
-                });
-              }
-            });
-          }
-
-          cachedFeedFilterSets = {
-            key: filterSetKey,
-            isFiltering,
-            allowedIds,
-            allowedHandles,
-            allowedNames,
-            mutedIds,
-            mutedHandles,
-            mutedNames
-          };
-        }
-
-        const {
-          isFiltering,
-          allowedIds,
-          allowedHandles,
-          allowedNames,
-          mutedIds,
-          mutedHandles,
-          mutedNames
-        } = cachedFeedFilterSets;
-
-        const hideWatched = Boolean(cachedSettings.hideWatched);
-        const hideShorts = Boolean(cachedSettings.hideShorts);
-        const onlyLive = Boolean(cachedSettings.onlyLive);
-
-        // Pre-hide unrelated Shorts shelves BEFORE video cards evaluation
-        const shelfSections = feedRoot.querySelectorAll(YT_DOM_SELECTORS.shelfSections.join(', '));
-        shelfSections.forEach(shelf => {
-          if (isFiltering || hideShorts) {
-            shelf.classList.add('yt-org-hidden');
-          } else {
-            shelf.classList.remove('yt-org-hidden');
-          }
-        });
-
-        // Fast-path when all filters are inactive
-        if (activeFilterFolderId === 'all' && selectedFilterFolderIds.size === 0 && mutedFilterFolderIds.size === 0 &&
-            !hideWatched && !hideShorts && !onlyLive && feedDurationFilter === 'all' && !feedSearchQuery) {
-          videoCards.forEach(card => {
-            card.classList.remove(
-              'yt-org-hidden',
-              'yt-org-hidden-card',
-              'yt-org-hidden-watched',
-              'yt-org-hidden-shorts',
-              'yt-org-hidden-nonlive',
-              'yt-org-hidden-live',
-              'yt-org-hidden-duration',
-              'yt-org-hidden-search'
-            );
-          });
-          handleFeedEmptyState(videoCards.length, false);
-          pumpAttempts = 0;
-          return;
-        }
-
-        let visibleCardsCount = 0;
-        const authorSelector = YT_DOM_SELECTORS.authorLinks.join(', ');
-
-        videoCards.forEach(card => {
-          // If parent shelf is hidden, card is also hidden
-          if (card.closest('.yt-org-hidden')) {
-            return;
-          }
-
-          // Memoize card metadata on card.dataset keyed by video link href
-          const currentHref = getCardVideoHref(card);
-          if (card.dataset && currentHref && card.dataset.ytOrgHref !== currentHref) {
-            card.dataset.ytOrgHref = currentHref;
-            delete card.dataset.ytOrgDurationSec;
-            delete card.dataset.ytOrgSearchText;
-            delete card.dataset.ytOrgAuthorsCached;
-            delete card.dataset.ytOrgAuthorHandles;
-            delete card.dataset.ytOrgAuthorIds;
-            delete card.dataset.ytOrgAuthorNames;
-            delete card.dataset.ytOrgAuthorRaw;
-            delete card.dataset.ytOrgIsShort;
-            delete card.dataset.ytOrgIsLive;
-          }
-
-          // 1. Hide Watched Check
-          if (hideWatched) {
-            const hasProgress = card.querySelector(
-              'ytd-thumbnail-overlay-resume-playback-renderer, #progress, [class*="resume-playback"], yt-thumbnail-overlay-progress-bar-view-model'
-            );
-            if (hasProgress) {
-              card.classList.add('yt-org-hidden-watched');
-            } else {
-              card.classList.remove('yt-org-hidden-watched');
-            }
-          } else {
-            card.classList.remove('yt-org-hidden-watched');
-          }
-
-          // 2. Hide Shorts Check
-          if (hideShorts) {
-            let isShortsCard = false;
-            if (card.dataset && currentHref && card.dataset.ytOrgHref === currentHref && card.dataset.ytOrgIsShort !== undefined) {
-              isShortsCard = card.dataset.ytOrgIsShort === '1';
-            } else {
-              isShortsCard = Boolean(
-                card.querySelector('a[href*="/shorts/"], yt-thumbnail-overlay-badge-view-model [aria-label*="Shorts"], yt-icon[type="shorts"]') ||
-                card.closest('ytd-rich-shelf-renderer[is-shorts], ytd-reel-shelf-renderer')
-              );
-              if (card.dataset && currentHref) {
-                card.dataset.ytOrgHref = currentHref;
-                card.dataset.ytOrgIsShort = isShortsCard ? '1' : '0';
-              }
-            }
-            if (isShortsCard) {
-              card.classList.add('yt-org-hidden-shorts');
-            } else {
-              card.classList.remove('yt-org-hidden-shorts');
-            }
-          } else {
-            card.classList.remove('yt-org-hidden-shorts');
-          }
-
-          // 3. Only Live Check
-          if (onlyLive) {
-            let isLiveCard = false;
-            if (card.dataset && currentHref && card.dataset.ytOrgHref === currentHref && card.dataset.ytOrgIsLive !== undefined) {
-              isLiveCard = card.dataset.ytOrgIsLive === '1';
-            } else {
-              if (card.querySelector('.badge-style-type-live-now, [badge-style="BADGE_STYLE_TYPE_LIVE_NOW"], [aria-label*="LIVE"], [aria-label*="直播"]')) {
-                isLiveCard = true;
-              } else {
-                const liveBadges = card.querySelectorAll('.badge, ytd-badge-supported-renderer, .yt-badge, yt-thumbnail-badge-view-model');
-                for (let i = 0; i < liveBadges.length; i++) {
-                  const t = (liveBadges[i].textContent || '').trim().toUpperCase();
-                  if (t.includes('LIVE') || t.includes('直播')) {
-                    isLiveCard = true;
-                    break;
-                  }
-                }
-              }
-              if (card.dataset && currentHref) {
-                card.dataset.ytOrgHref = currentHref;
-                card.dataset.ytOrgIsLive = isLiveCard ? '1' : '0';
-              }
-            }
-            if (!isLiveCard) {
-              card.classList.add('yt-org-hidden-nonlive');
-            } else {
-              card.classList.remove('yt-org-hidden-nonlive');
-            }
-          } else {
-            card.classList.remove('yt-org-hidden-nonlive');
-          }
-
-          // 4. Folder Channel Filter & Focus Mute Check
-          // Only inspect author links, preventing video title @mention penetrations
-          let authorMeta = null;
-          let matchedMute = false;
-          let matchedAllowed = false;
-
-          if (mutedFilterFolderIds.size > 0 || isFiltering) {
-            authorMeta = getCardAuthorMetadata(card, currentHref, authorSelector);
-            if (mutedFilterFolderIds.size > 0) {
-              matchedMute =
-                authorMeta.handles.some(h => mutedHandles.has(h)) ||
-                authorMeta.ids.some(cid => mutedIds.has(cid)) ||
-                authorMeta.names.some(text => mutedNames.has(text));
-            }
-            if (!matchedMute && isFiltering) {
-              matchedAllowed =
-                authorMeta.handles.some(h => allowedHandles.has(h)) ||
-                authorMeta.ids.some(cid => allowedIds.has(cid)) ||
-                authorMeta.names.some(text => allowedNames.has(text));
-            }
-          }
-
-          if (matchedMute) {
-            card.classList.add('yt-org-hidden');
-          } else if (isFiltering) {
-            if (matchedAllowed) {
-              card.classList.remove('yt-org-hidden');
-            } else {
-              card.classList.add('yt-org-hidden');
-            }
-          } else {
-            card.classList.remove('yt-org-hidden');
-          }
-
-          // 5a. Duration Filter Check
-          let isHiddenDuration = false;
-          if (feedDurationFilter !== 'all') {
-            const durationSec = parseVideoDurationSeconds(card, currentHref);
-            let isDurationMatch = false;
-            if (feedDurationFilter === 'short') {
-              isDurationMatch = durationSec >= 0 && durationSec < 300;
-            } else if (feedDurationFilter === 'medium') {
-              isDurationMatch = durationSec >= 300 && durationSec <= 1200;
-            } else if (feedDurationFilter === 'long') {
-              isDurationMatch = durationSec > 1200;
-            }
-            card.classList.toggle('yt-org-hidden-duration', !isDurationMatch);
-            isHiddenDuration = !isDurationMatch;
-          } else {
-            card.classList.remove('yt-org-hidden-duration');
-          }
-
-          // 5b. In-Feed Search Filter Check
-          let isHiddenSearch = false;
-          if (feedSearchQuery.length > 0) {
-            let searchText = (card.dataset && currentHref && card.dataset.ytOrgHref === currentHref && card.dataset.ytOrgSearchText) || '';
-            if (!searchText) {
-              const titleEl = card.querySelector('#video-title, #video-title-link, h3 a, .yt-lockup-metadata-view-model__title');
-              const titleText = (titleEl?.textContent || titleEl?.getAttribute?.('title') || '').trim();
-              if (!authorMeta) {
-                authorMeta = getCardAuthorMetadata(card, currentHref, authorSelector);
-              }
-              searchText = `${titleText} ${authorMeta.rawParts.join(' ')}`.toLowerCase();
-              if (card.dataset && currentHref && searchText.trim()) {
-                card.dataset.ytOrgHref = currentHref;
-                card.dataset.ytOrgSearchText = searchText;
-              }
-            }
-            const isSearchMatch = searchText.includes(feedSearchQuery);
-            card.classList.toggle('yt-org-hidden-search', !isSearchMatch);
-            isHiddenSearch = !isSearchMatch;
-          } else {
-            card.classList.remove('yt-org-hidden-search');
-          }
-
-          // Count visible cards
-          const isHidden = card.classList.contains('yt-org-hidden') ||
-                           card.classList.contains('yt-org-hidden-card') ||
-                           card.classList.contains('yt-org-hidden-watched') ||
-                           card.classList.contains('yt-org-hidden-shorts') ||
-                           card.classList.contains('yt-org-hidden-nonlive') ||
-                           card.classList.contains('yt-org-hidden-live');
-          if (!isHidden && !isHiddenDuration && !isHiddenSearch) {
-            visibleCardsCount++;
-          }
-        });
-
-        // 6. Empty State Display
-        handleFeedEmptyState(visibleCardsCount, isFiltering || mutedFilterFolderIds.size > 0);
-
-        // 7. Prevent Feed Starvation / Broken Infinite Scroll (Scroll Pump)
-        if ((isFiltering || mutedFilterFolderIds.size > 0 || hideShorts || hideWatched || onlyLive || feedDurationFilter !== 'all' || Boolean(feedSearchQuery)) && visibleCardsCount < 6) {
-          pumpFeedIfNeeded(visibleCardsCount);
-        } else if (visibleCardsCount >= 6) {
-          pumpAttempts = 0;
-        }
-
+        runApplyFeedFiltersNow({ forceFull });
       } finally {
         isApplyingFilter = false;
+        if (reapplyFilterAfterCurrent) {
+          reapplyFilterAfterCurrent = false;
+          applyFeedFilters();
+        }
       }
     });
   }
 
-  function handleFeedEmptyState(visibleCount, hasFolderOrMuteFilter) {
-    const richGrid = document.querySelector('ytd-browse ytd-rich-grid-renderer, ytd-rich-grid-renderer');
-    if (!richGrid) return;
+  function getCachedEmptyStateEl() {
+    if (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) {
+      return cachedFeedEmptyStateEl;
+    }
+    cachedFeedEmptyStateEl = document.getElementById('yt-org-feed-empty-state');
+    return cachedFeedEmptyStateEl;
+  }
 
-    let emptyEl = document.getElementById('yt-org-feed-empty-state');
+  function handleFeedEmptyState(visibleCount, hasFolderOrMuteFilter, feedRootOverride) {
     const isFiltered = hasFolderOrMuteFilter || cachedSettings.hideWatched || cachedSettings.hideShorts || cachedSettings.onlyLive || feedDurationFilter !== 'all' || Boolean(feedSearchQuery);
 
     if (isPumping && visibleCount === 0) {
-      if (emptyEl) emptyEl.style.display = 'none';
+      if (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) {
+        cachedFeedEmptyStateEl.style.display = 'none';
+      }
       return;
     }
 
+    if (!isFiltered || visibleCount > 0) {
+      if (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) {
+        cachedFeedEmptyStateEl.style.display = 'none';
+      }
+      return;
+    }
+
+    const richGrid = (feedRootOverride && feedRootOverride !== document) ? feedRootOverride : getActiveSubscriptionsFeedRoot();
+    if (!richGrid) return;
+
+    let emptyEl = getCachedEmptyStateEl();
     if (isFiltered && visibleCount === 0) {
       if (!emptyEl) {
         emptyEl = document.createElement('div');
         emptyEl.id = 'yt-org-feed-empty-state';
-        const contents = richGrid.querySelector('#contents');
-        if (contents) {
-          contents.parentNode.insertBefore(emptyEl, contents.nextSibling);
-        } else {
-          richGrid.appendChild(emptyEl);
+        cachedFeedEmptyStateEl = emptyEl;
+      }
+      const statusEl = (cachedFeedPumpStatusEl && cachedFeedPumpStatusEl.isConnected !== false)
+        ? cachedFeedPumpStatusEl
+        : document.getElementById('yt-org-feed-pump-status');
+      const contents = cachedFeedContentsEl || richGrid.querySelector('#contents');
+      const targetParent = (statusEl && statusEl.parentNode) || (contents && contents.parentNode) || richGrid;
+      if (statusEl && statusEl.parentNode === targetParent) {
+        if (emptyEl.parentNode !== targetParent || statusEl.nextSibling !== emptyEl) {
+          targetParent.insertBefore(emptyEl, statusEl.nextSibling);
         }
+      } else if (contents && contents.parentNode === targetParent) {
+        if (emptyEl.parentNode !== targetParent) {
+          targetParent.insertBefore(emptyEl, contents.nextSibling);
+        }
+      } else if (emptyEl.parentNode !== targetParent) {
+        targetParent.appendChild(emptyEl);
       }
 
       let emptyMsg = '目前沒有符合條件的最新影片，或已全部觀看。';
@@ -1631,77 +2378,530 @@
       `;
       const resetBtn = emptyEl.querySelector('#yt-org-empty-reset-btn');
       if (resetBtn) {
-        resetBtn.onclick = () => {
-          selectedFilterFolderIds.clear();
-          mutedFilterFolderIds.clear();
-          activeFilterFolderId = 'all';
-          feedSearchQuery = '';
-          feedDurationFilter = 'all';
-          cachedSettings.activeFeedFolderId = 'all';
-          cachedSettings.selectedFeedFolderIds = [];
-          cachedSettings.mutedFeedFolderIds = [];
-          cachedSettings.feedDurationFilter = 'all';
-          YTFolderStorage.updateSettings({
-            activeFeedFolderId: 'all',
-            selectedFeedFolderIds: [],
-            mutedFeedFolderIds: [],
-            feedDurationFilter: 'all'
-          });
-          const searchInputEl = document.getElementById('yt-org-feed-search-input');
-          if (searchInputEl) searchInputEl.value = '';
-          const durationSelectEl = document.getElementById('yt-org-feed-duration-select');
-          if (durationSelectEl) durationSelectEl.value = 'all';
-          updateFeedFilterChipsUI();
-          applyFeedFilters();
-        };
+        resetBtn.addEventListener('click', resetAllFeedFilters);
       }
       emptyEl.style.display = 'flex';
-    } else {
-      if (emptyEl) {
-        emptyEl.style.display = 'none';
-      }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Feed Starvation Prevention (Scroll Pump)
+  // Bottom-Aware Continuation Controller (Scroll Pump)
   // ---------------------------------------------------------------------------
-  let isPumping = false;
-  let pumpAttempts = 0;
-  let lastPumpKey = '';
-  let lastPumpedFolderId = null;
+  function isContinuationSpinnerActive(feedRoot, continuation) {
+    const spinnerSelector = 'tp-yt-paper-spinner[active], #spinner[active]';
+    if (continuation && typeof continuation.querySelector === 'function') {
+      const sp = continuation.querySelector(spinnerSelector);
+      if (sp && !hasHiddenAncestor(sp)) return true;
+    }
+    if (feedRoot && typeof feedRoot.querySelector === 'function') {
+      const sp = feedRoot.querySelector(spinnerSelector);
+      if (sp && !hasHiddenAncestor(sp)) return true;
+    }
+    return false;
+  }
 
-  function pumpFeedIfNeeded(visibleCount) {
-    if (isPumping) return;
+  function ensurePumpStatusElement(feedRoot) {
+    if (!feedRoot) return null;
+    let statusEl = (cachedFeedPumpStatusEl && cachedFeedPumpStatusEl.isConnected !== false)
+      ? cachedFeedPumpStatusEl
+      : document.getElementById('yt-org-feed-pump-status');
+    if (!statusEl) {
+      statusEl = document.createElement('div');
+      statusEl.id = 'yt-org-feed-pump-status';
+      statusEl.className = 'yt-org-feed-pump-status';
+
+      const textSpan = document.createElement('span');
+      textSpan.id = 'yt-org-pump-status-text';
+      textSpan.className = 'yt-org-pump-status-text';
+
+      const actionsDiv = document.createElement('div');
+      actionsDiv.className = 'yt-org-pump-status-actions';
+
+      const pauseBtn = document.createElement('button');
+      pauseBtn.type = 'button';
+      pauseBtn.id = 'yt-org-pump-pause-btn';
+      pauseBtn.className = 'yt-org-pump-btn yt-org-pump-btn-secondary';
+      pauseBtn.textContent = '暫停掃描';
+      pauseBtn.addEventListener('click', () => {
+        pauseFeedPumpByUser();
+      });
+
+      const continueBtn = document.createElement('button');
+      continueBtn.type = 'button';
+      continueBtn.id = 'yt-org-pump-continue-btn';
+      continueBtn.className = 'yt-org-pump-btn yt-org-pump-btn-primary';
+      continueBtn.textContent = '繼續掃描更多';
+      continueBtn.addEventListener('click', () => {
+        startScrollWavePump('manual');
+      });
+
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.id = 'yt-org-pump-reset-btn';
+      resetBtn.className = 'yt-org-pump-btn yt-org-pump-btn-secondary';
+      resetBtn.textContent = '檢視全部動態';
+      resetBtn.addEventListener('click', () => {
+        resetAllFeedFilters();
+      });
+
+      actionsDiv.appendChild(pauseBtn);
+      actionsDiv.appendChild(continueBtn);
+      actionsDiv.appendChild(resetBtn);
+      statusEl.appendChild(textSpan);
+      statusEl.appendChild(actionsDiv);
+      statusEl._pumpRefs = { textEl: textSpan, pauseBtn, continueBtn, resetBtn };
+    }
+    cachedFeedPumpStatusEl = statusEl;
+
+    const emptyEl = (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) ? cachedFeedEmptyStateEl : null;
+    const contents = (cachedFeedContentsEl && cachedFeedContentsEl.isConnected !== false)
+      ? cachedFeedContentsEl
+      : (typeof feedRoot.querySelector === 'function' ? feedRoot.querySelector('#contents') : null);
+    const targetParent = (contents && contents.parentNode) ? contents.parentNode : feedRoot;
+    if (emptyEl && emptyEl.parentNode === targetParent) {
+      if (statusEl.parentNode !== targetParent || statusEl.nextSibling !== emptyEl) {
+        targetParent.insertBefore(statusEl, emptyEl);
+      }
+    } else if (contents && contents.parentNode === targetParent) {
+      if (statusEl.parentNode !== targetParent || contents.nextSibling !== statusEl) {
+        targetParent.insertBefore(statusEl, contents.nextSibling);
+      }
+    } else if (statusEl.parentNode !== targetParent) {
+      targetParent.appendChild(statusEl);
+    }
+
+    return statusEl;
+  }
+
+  function renderPumpStatusBar(feedRoot, visibleCount) {
+    if (!window.location.pathname.startsWith('/feed/subscriptions') || !isAnyFeedFilterActive()) {
+      const existing = cachedFeedPumpStatusEl || document.getElementById('yt-org-feed-pump-status');
+      if (existing) existing.style.display = 'none';
+      return;
+    }
+
+    const statusEl = ensurePumpStatusElement(feedRoot);
+    if (!statusEl) return;
+    statusEl.style.display = 'flex';
+
+    const refs = statusEl._pumpRefs;
+    const textEl = refs ? refs.textEl : statusEl.querySelector('#yt-org-pump-status-text');
+    const pauseBtn = refs ? refs.pauseBtn : statusEl.querySelector('#yt-org-pump-pause-btn');
+    const continueBtn = refs ? refs.continueBtn : statusEl.querySelector('#yt-org-pump-continue-btn');
+
+    const countLabel = typeof visibleCount === 'number' ? visibleCount : currentVisibleCardCount;
+    if (textEl) {
+      if (isPumping) {
+        textEl.textContent = `⏳ 正在掃描更多訂閱影片…（目前顯示 ${countLabel} 部）`;
+      } else if (pumpUserPaused) {
+        textEl.textContent = `⏸️ 已暫停自動掃描（目前顯示 ${countLabel} 部）`;
+      } else if (pumpStatusState === 'stalled') {
+        textEl.textContent = `⚠️ 暫時沒有載入更多影片（目前顯示 ${countLabel} 部）`;
+      } else if (pumpStatusState === 'exhausted') {
+        textEl.textContent = `✅ 已掃描至目前訂閱動態底部（共顯示 ${countLabel} 部）`;
+      } else {
+        textEl.textContent = `📺 目前顯示 ${countLabel} 部符合條件的影片`;
+      }
+    }
+
+    if (pauseBtn) {
+      pauseBtn.style.display = isPumping ? 'inline-flex' : 'none';
+    }
+    if (continueBtn) {
+      continueBtn.style.display = !isPumping ? 'inline-flex' : 'none';
+    }
+  }
+
+  function pauseFeedPumpByUser() {
+    pumpUserPaused = true;
+    pumpMode = 'idle';
+    pumpInFlight = false;
+    isPumping = false;
+    pumpStatusState = 'paused';
+    if (pumpTimer) {
+      clearTimeout(pumpTimer);
+      pumpTimer = null;
+    }
+    const feedRoot = getActiveSubscriptionsFeedRoot() || document;
+    renderPumpStatusBar(feedRoot, currentVisibleCardCount);
+    handleFeedEmptyState(currentVisibleCardCount, isFilteringOrMutedActive());
+  }
+
+  function isFilteringOrMutedActive() {
+    return (
+      selectedFilterFolderIds.size > 0 ||
+      (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') ||
+      mutedFilterFolderIds.size > 0
+    );
+  }
+
+  function onFeedWindowScroll() {
+    const curY = (typeof window.scrollY === 'number' ? window.scrollY : window.pageYOffset) || 0;
+    isScrollingUp = curY < lastScrollY - 20;
+    lastScrollY = curY;
+
+    if (scrollFallbackRafPending) return;
+    scrollFallbackRafPending = true;
+    const scheduleCheck = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    scheduleCheck(() => {
+      scrollFallbackRafPending = false;
+      if (!window.location.pathname.startsWith('/feed/subscriptions')) return;
+      if (!isAnyFeedFilterActive() || pumpUserPaused || isScrollingUp) return;
+      const docEl = document.documentElement;
+      const scrollHeight = docEl ? (docEl.scrollHeight || 0) : 0;
+      const viewportBottom = ((typeof window.scrollY === 'number' ? window.scrollY : window.pageYOffset) || 0) + (window.innerHeight || 0);
+      if (scrollHeight > 0 && viewportBottom >= scrollHeight - 800) {
+        startScrollWavePump('scroll');
+      }
+    });
+  }
+
+  function ensureContinuationObservers(feedRoot, continuation) {
+    if (typeof IntersectionObserver === 'function') {
+      if (!continuationObserver) {
+        continuationObserver = new IntersectionObserver((entries) => {
+          if (!entries || !entries.length) return;
+          for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            if (entry && entry.isIntersecting && !hasHiddenAncestor(entry.target)) {
+              startScrollWavePump('intersection');
+              break;
+            }
+          }
+        }, { root: null, rootMargin: '600px 0px', threshold: 0 });
+      }
+      if (continuation && observedContinuationEl !== continuation) {
+        if (observedContinuationEl && typeof continuationObserver.unobserve === 'function') {
+          try { continuationObserver.unobserve(observedContinuationEl); } catch (e) {}
+        }
+        observedContinuationEl = continuation;
+        if (typeof continuationObserver.observe === 'function') {
+          continuationObserver.observe(continuation);
+        }
+      } else if (!continuation && observedContinuationEl) {
+        if (typeof continuationObserver.unobserve === 'function') {
+          try { continuationObserver.unobserve(observedContinuationEl); } catch (e) {}
+        }
+        observedContinuationEl = null;
+      }
+    }
+
+    if (!scrollFallbackBound) {
+      window.addEventListener('scroll', onFeedWindowScroll, { passive: true });
+      scrollFallbackBound = true;
+    }
+  }
+
+  function teardownFeedPump() {
+    if (pumpTimer) {
+      clearTimeout(pumpTimer);
+      pumpTimer = null;
+    }
+    if (continuationObserver) {
+      try { continuationObserver.disconnect(); } catch (e) {}
+      continuationObserver = null;
+    }
+    observedContinuationEl = null;
+    if (scrollFallbackBound) {
+      window.removeEventListener('scroll', onFeedWindowScroll);
+      scrollFallbackBound = false;
+    }
+    isPumping = false;
+    pumpMode = 'idle';
+    pumpInFlight = false;
+    pumpSpinnerWaitCount = 0;
+    pumpStatusState = 'idle';
+    const statusEl = (cachedFeedPumpStatusEl && cachedFeedPumpStatusEl.isConnected !== false)
+      ? cachedFeedPumpStatusEl
+      : document.getElementById('yt-org-feed-pump-status');
+    if (statusEl) {
+      statusEl.style.display = 'none';
+    }
+  }
+
+  function triggerContinuationLoadNonHijacking(continuation) {
+    const curY = (typeof window.scrollY === 'number' ? window.scrollY : window.pageYOffset) || 0;
+    const curX = (typeof window.scrollX === 'number' ? window.scrollX : window.pageXOffset) || 0;
+
+    if (pumpMode === 'initial' && curY < 120 && typeof continuation.scrollIntoView === 'function') {
+      try {
+        continuation.scrollIntoView({ behavior: 'auto', block: 'end' });
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo(curX, curY);
+        }
+      } catch (e) {}
+    }
+
+    if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+      try {
+        window.dispatchEvent(new Event('scroll'));
+      } catch (e) {}
+    }
+
+    const docEl = document.documentElement;
+    const scrollHeight = docEl ? (docEl.scrollHeight || 0) : 0;
+    const nearBottom = scrollHeight > 0 && (curY + (window.innerHeight || 0)) >= scrollHeight - 900;
+    if (nearBottom && !isScrollingUp && typeof window.scrollBy === 'function') {
+      try {
+        window.scrollBy(0, 1);
+        window.scrollBy(0, -1);
+      } catch (e) {}
+    }
+  }
+
+  function schedulePumpWatchdog(feedRoot, delayMs) {
+    if (pumpTimer) {
+      clearTimeout(pumpTimer);
+    }
+    pumpTimer = setTimeout(() => {
+      pumpTimer = null;
+      if (!isPumping || pumpUserPaused || pumpMode === 'idle') return;
+      if (!window.location.pathname.startsWith('/feed/subscriptions') || !isAnyFeedFilterActive()) {
+        teardownFeedPump();
+        return;
+      }
+
+      const activeRoot = getActiveSubscriptionsFeedRoot() || feedRoot || document;
+      const continuation = findScopedContinuation(activeRoot);
+
+      if (pumpInFlight && lastFeedBatchAddedAt > pumpInFlightStartedAt) {
+        pumpInFlight = false;
+        pumpConsecutiveStalls = 0;
+        pumpSpinnerWaitCount = 0;
+        applyFeedFilters();
+        return;
+      }
+
+      if (isContinuationSpinnerActive(activeRoot, continuation)) {
+        pumpSpinnerWaitCount++;
+        if (pumpSpinnerWaitCount <= 8) {
+          schedulePumpWatchdog(activeRoot, PUMP_INFLIGHT_WAIT_MS);
+          return;
+        }
+      }
+
+      // Zero new cards within timeout
+      pumpInFlight = false;
+      pumpSpinnerWaitCount = 0;
+      pumpConsecutiveStalls++;
+      if (pumpConsecutiveStalls >= PUMP_MAX_CONSECUTIVE_STALLS) {
+        pumpMode = 'idle';
+        isPumping = false;
+        pumpExhausted = true;
+        pumpStatusState = 'stalled';
+        renderPumpStatusBar(activeRoot, currentVisibleCardCount);
+        handleFeedEmptyState(currentVisibleCardCount, isFilteringOrMutedActive());
+        return;
+      }
+
+      onFeedFilterPassCompleted(currentVisibleCardCount, activeRoot);
+    }, delayMs);
+  }
+
+  function stepFeedPump(feedRoot, continuation) {
+    if (pumpUserPaused || pumpMode === 'idle') return;
+    if (!continuation) {
+      pumpMode = 'idle';
+      pumpInFlight = false;
+      isPumping = false;
+      pumpExhausted = true;
+      pumpStatusState = 'exhausted';
+      renderPumpStatusBar(feedRoot, currentVisibleCardCount);
+      handleFeedEmptyState(currentVisibleCardCount, isFilteringOrMutedActive());
+      return;
+    }
+
+    if (isContinuationSpinnerActive(feedRoot, continuation)) {
+      isPumping = true;
+      pumpStatusState = 'scanning';
+      if (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) {
+        cachedFeedEmptyStateEl.style.display = 'none';
+      }
+      renderPumpStatusBar(feedRoot, currentVisibleCardCount);
+      schedulePumpWatchdog(feedRoot, PUMP_INFLIGHT_WAIT_MS);
+      return;
+    }
+
+    if (pumpInFlight) {
+      const elapsed = Date.now() - pumpInFlightStartedAt;
+      if (elapsed < PUMP_INFLIGHT_WAIT_MS) {
+        return;
+      }
+    }
+
+    isPumping = true;
+    pumpInFlight = true;
+    pumpInFlightStartedAt = Date.now();
+    pumpSpinnerWaitCount = 0;
+    pumpBatchesSent++;
+    pumpStatusState = 'scanning';
+
+    if (cachedFeedEmptyStateEl && cachedFeedEmptyStateEl.isConnected !== false) {
+      cachedFeedEmptyStateEl.style.display = 'none';
+    }
+    renderPumpStatusBar(feedRoot, currentVisibleCardCount);
+    triggerContinuationLoadNonHijacking(continuation);
+    schedulePumpWatchdog(feedRoot, PUMP_STALL_TIMEOUT_MS);
+  }
+
+  function startScrollWavePump(source) {
     if (!window.location.pathname.startsWith('/feed/subscriptions')) return;
-    if (typeof visibleCount === 'number' && visibleCount >= 6) return;
+    if (!isAnyFeedFilterActive()) return;
+    if (source !== 'manual' && pumpUserPaused) return;
+
+    if (source === 'manual') {
+      pumpUserPaused = false;
+      pumpExhausted = false;
+      pumpConsecutiveStalls = 0;
+      continuationCacheDirty = true;
+    } else if (pumpExhausted) {
+      return;
+    }
+
+    const feedRoot = getActiveSubscriptionsFeedRoot() || document;
+    const continuation = findScopedContinuation(feedRoot);
+
+    if (!continuation) {
+      pumpMode = 'idle';
+      pumpInFlight = false;
+      isPumping = false;
+      pumpExhausted = true;
+      pumpStatusState = 'exhausted';
+      renderPumpStatusBar(feedRoot, currentVisibleCardCount);
+      return;
+    }
+
+    if (pumpMode === 'idle') {
+      pumpMode = 'wave';
+      pumpTargetVisible = currentVisibleCardCount + SCROLL_WAVE_ADD_VISIBLE;
+      pumpMaxBatches = SCROLL_WAVE_MAX_BATCHES;
+      pumpBatchesSent = 0;
+      pumpConsecutiveStalls = 0;
+      pumpSpinnerWaitCount = 0;
+      pumpStatusState = 'scanning';
+      isPumping = true;
+      stepFeedPump(feedRoot, continuation);
+    } else if (source === 'manual' && !pumpInFlight) {
+      stepFeedPump(feedRoot, continuation);
+    }
+  }
+
+  function onFeedFilterPassCompleted(visibleCount, feedRoot) {
+    if (!window.location.pathname.startsWith('/feed/subscriptions') || !isAnyFeedFilterActive()) {
+      teardownFeedPump();
+      return;
+    }
 
     const selTokens = Array.from(selectedFilterFolderIds).sort().join(',');
     const muteTokens = Array.from(mutedFilterFolderIds).sort().join(',');
     const currentKey = `${activeFilterFolderId}_${selTokens}_${muteTokens}_${cachedSettings.hideShorts}_${cachedSettings.hideWatched}_${cachedSettings.onlyLive}_${feedDurationFilter}_${feedSearchQuery}`;
+
     if (lastPumpKey !== currentKey) {
       lastPumpKey = currentKey;
       lastPumpedFolderId = activeFilterFolderId;
-      pumpAttempts = 0;
+      pumpBatchesSent = 0;
+      pumpConsecutiveStalls = 0;
+      pumpSpinnerWaitCount = 0;
+      pumpUserPaused = false;
+      pumpExhausted = false;
+      pumpInFlight = false;
+      pumpMode = 'idle';
+      isPumping = false;
+      pumpStatusState = 'idle';
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
     }
 
-    if (pumpAttempts >= 5) return;
+    const activeRoot = feedRoot || getActiveSubscriptionsFeedRoot() || document;
+    const continuation = findScopedContinuation(activeRoot);
+    ensureContinuationObservers(activeRoot, continuation);
 
-    const continuation = document.querySelector('ytd-continuation-item-renderer');
-    if (!continuation) return;
-
-    isPumping = true;
-    pumpAttempts++;
-
-    try {
-      continuation.scrollIntoView({ behavior: 'auto', block: 'end' });
-      window.scrollBy(0, 100);
-    } catch (e) {}
-
-    setTimeout(() => {
+    if (pumpUserPaused) {
       isPumping = false;
-      applyFeedFilters();
-    }, 600);
+      pumpMode = 'idle';
+      pumpStatusState = 'paused';
+      renderPumpStatusBar(activeRoot, visibleCount);
+      return;
+    }
+
+    if (pumpInFlight && lastFeedBatchAddedAt > pumpInFlightStartedAt) {
+      pumpInFlight = false;
+      pumpConsecutiveStalls = 0;
+      pumpSpinnerWaitCount = 0;
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+    }
+
+    if (pumpMode === 'idle') {
+      if (visibleCount < INITIAL_FILL_TARGET_VISIBLE && !pumpExhausted && continuation) {
+        pumpMode = 'initial';
+        pumpTargetVisible = INITIAL_FILL_TARGET_VISIBLE;
+        pumpMaxBatches = INITIAL_FILL_MAX_BATCHES;
+        pumpBatchesSent = 0;
+        pumpConsecutiveStalls = 0;
+        pumpSpinnerWaitCount = 0;
+        pumpStatusState = 'scanning';
+      } else {
+        isPumping = false;
+        if (!continuation && visibleCount < INITIAL_FILL_TARGET_VISIBLE) {
+          pumpExhausted = true;
+          pumpStatusState = 'exhausted';
+        } else if (pumpStatusState !== 'stalled' && pumpStatusState !== 'exhausted') {
+          pumpStatusState = 'target_reached';
+        }
+        renderPumpStatusBar(activeRoot, visibleCount);
+        return;
+      }
+    }
+
+    // Active 'initial' or 'wave' mode
+    if (visibleCount >= pumpTargetVisible) {
+      pumpMode = 'idle';
+      pumpInFlight = false;
+      isPumping = false;
+      pumpStatusState = 'target_reached';
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      renderPumpStatusBar(activeRoot, visibleCount);
+      return;
+    }
+
+    if (pumpBatchesSent >= pumpMaxBatches) {
+      pumpMode = 'idle';
+      pumpInFlight = false;
+      isPumping = false;
+      pumpStatusState = 'target_reached';
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      renderPumpStatusBar(activeRoot, visibleCount);
+      handleFeedEmptyState(visibleCount, isFilteringOrMutedActive());
+      return;
+    }
+
+    if (!continuation) {
+      pumpMode = 'idle';
+      pumpInFlight = false;
+      isPumping = false;
+      pumpExhausted = true;
+      pumpStatusState = 'exhausted';
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      renderPumpStatusBar(activeRoot, visibleCount);
+      handleFeedEmptyState(visibleCount, isFilteringOrMutedActive());
+      return;
+    }
+
+    stepFeedPump(activeRoot, continuation);
   }
 
   // ---------------------------------------------------------------------------
@@ -1726,6 +2926,7 @@
           selectedFilterFolderIds.clear();
           activeFilterFolderId = 'all';
           persistFeedFilterFolderState();
+          updateSidebarActiveClassesInPlace();
           updateFeedFilterChipsUI();
           applyFeedFilters();
           showToast('快捷鍵 Alt+0：切換至【全部動態】');
@@ -1744,6 +2945,7 @@
             mutedFilterFolderIds.delete(folder.id);
             activeFilterFolderId = folder.id;
             persistFeedFilterFolderState();
+            updateSidebarActiveClassesInPlace();
             updateFeedFilterChipsUI();
             applyFeedFilters();
             showToast(`快捷鍵 Alt+${num}：切換至【${display.name}】`);
@@ -2508,24 +3710,51 @@
   // ---------------------------------------------------------------------------
   // Master Lifecycle Handler
   // ---------------------------------------------------------------------------
+  let pageUpdateDebounceTimer = null;
+  let isPageUpdating = false;
+  let pendingPageUpdate = false;
+
   async function onPageUpdate() {
-    lastMonitoredSubState = null;
-    lastMonitoredChannelKey = null;
-    if (globalFloatingDropdown && globalFloatingDropdown.classList.contains('show')) {
-      globalFloatingDropdown.classList.remove('show');
+    if (isPageUpdating) {
+      pendingPageUpdate = true;
+      return;
     }
-    await loadData();
-    injectSidebarSection();
-    checkAndInjectFeedFilter();
-    checkAndInjectChannelTagger();
-    checkAndInjectChannelsSyncBanner();
-    monitorChannelSubscribeButtonState();
-    setupKeyboardShortcuts();
+    isPageUpdating = true;
+    try {
+      lastMonitoredSubState = null;
+      lastMonitoredChannelKey = null;
+      if (globalFloatingDropdown && globalFloatingDropdown.classList.contains('show')) {
+        globalFloatingDropdown.classList.remove('show');
+      }
+      await loadData();
+      injectSidebarSection();
+      checkAndInjectFeedFilter();
+      checkAndInjectChannelTagger();
+      checkAndInjectChannelsSyncBanner();
+      monitorChannelSubscribeButtonState();
+      setupKeyboardShortcuts();
+    } finally {
+      isPageUpdating = false;
+      if (pendingPageUpdate) {
+        pendingPageUpdate = false;
+        schedulePageUpdate();
+      }
+    }
   }
 
-  window.addEventListener('yt-navigate-finish', onPageUpdate);
-  window.addEventListener('yt-page-data-updated', onPageUpdate);
-  window.addEventListener('popstate', onPageUpdate);
+  function schedulePageUpdate() {
+    if (pageUpdateDebounceTimer) {
+      clearTimeout(pageUpdateDebounceTimer);
+    }
+    pageUpdateDebounceTimer = setTimeout(() => {
+      pageUpdateDebounceTimer = null;
+      onPageUpdate();
+    }, 80);
+  }
+
+  window.addEventListener('yt-navigate-finish', schedulePageUpdate);
+  window.addEventListener('yt-page-data-updated', schedulePageUpdate);
+  window.addEventListener('popstate', schedulePageUpdate);
 
   let storageReloadDebounceTimer = null;
   let pendingGranularSettingsSync = false;
@@ -2589,10 +3818,16 @@
 
   async function syncFromStorageChange(options) {
     const force = Boolean(options && options.force);
+    const settingsOnly = Boolean(options && options.settingsOnly);
     if (force) {
       suppressEchoUntil = 0;
+      suppressNextStorageSidebarRebuild = false;
     }
-    if (suppressNextStorageSidebarRebuild) {
+    if (!force && settingsOnly && suppressSettingsOnlyEchoUntil > Date.now()) {
+      suppressNextStorageSidebarRebuild = false;
+      return;
+    }
+    if (!force && suppressNextStorageSidebarRebuild) {
       suppressNextStorageSidebarRebuild = false;
       suppressEchoUntil = Date.now() + 200;
       return;
@@ -2614,13 +3849,23 @@
     }, 120);
   }
 
-  window.addEventListener('yt-folders-storage-updated', () => syncFromStorageChange());
+  window.addEventListener('yt-folders-storage-updated', () => {
+    if (suppressSettingsOnlyEchoUntil > Date.now()) {
+      suppressNextStorageSidebarRebuild = false;
+      return;
+    }
+    syncFromStorageChange({ settingsOnly: true });
+  });
 
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === 'local' && (changes.yt_folders || changes.yt_channels || changes.yt_settings)) {
         const hasFolderOrChannelChanges = Boolean(changes.yt_folders || changes.yt_channels);
         const onlySettingsChanged = Boolean(changes.yt_settings && !hasFolderOrChannelChanges);
+        if (onlySettingsChanged && suppressSettingsOnlyEchoUntil > Date.now()) {
+          suppressNextStorageSidebarRebuild = false;
+          return;
+        }
         const sameShowInSidebar = changes.yt_settings?.newValue?.showInSidebar === changes.yt_settings?.oldValue?.showInSidebar;
         if (onlySettingsChanged && sameShowInSidebar && isNewFolderInputFocusedOrVisible()) {
           if (suppressNextStorageSidebarRebuild) {
@@ -2645,7 +3890,7 @@
           return;
         }
         pendingGranularSettingsSync = false;
-        syncFromStorageChange({ force: hasFolderOrChannelChanges });
+        syncFromStorageChange({ force: hasFolderOrChannelChanges, settingsOnly: onlySettingsChanged });
       }
     });
   }
@@ -2785,7 +4030,9 @@
     } else if (!hasHarvestedSidebarThisSession && sidebarHarvestAttempts < 3 && document.getElementById('yt-org-sidebar-section')) {
       harvestSidebarSubscriptions();
     }
-    if (cachedSettings?.showFeedFilter !== false && window.location.pathname.startsWith('/feed/subscriptions') && !document.getElementById('yt-org-feed-filter-container')) {
+    if (cachedSettings?.showFeedFilter !== false && window.location.pathname.startsWith('/feed/subscriptions') &&
+        (!lastAppliedFeedRoot || lastAppliedFeedRoot.isConnected === false) &&
+        !document.getElementById('yt-org-feed-filter-container')) {
       checkAndInjectFeedFilter();
     }
     const pathname = window.location.pathname;

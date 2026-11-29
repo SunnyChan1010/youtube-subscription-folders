@@ -4,6 +4,29 @@
 
 ---
 
+## [1.4.2] - 2026-11-29
+
+### 🐛 動態牆分組過濾與無限滾動核心修復 (Fixed)
+- **修復 `card.closest('.yt-org-hidden')` 永久隱藏 Bug (`scripts/content.js` / `styles/content.css`)**：
+  - 將推薦／Shorts 橫列隱藏類別獨立為 `.yt-org-hidden-shelf`，卡片過濾入口僅檢查父層 `card.parentElement?.closest('.yt-org-hidden-shelf')`，避免卡片被自身 `.yt-org-hidden` 誤鎖；同步統一為 `.yt-org-card-hidden`。
+  - 徹底解決「直接從分組 A 切換至分組 B 時卡片無法重新顯示」以及「Polymer 延遲渲染作者連結造成新片永久消失」的問題（加入 Pending-Author Guard，未完成水合時標記 `authorPending = true` 不寫入 `filterKey`，待作者節點插入立即重評還原）。
+- **新增新版 YouTube 鎖定卡片作者選擇器**：於 `YT_DOM_SELECTORS.authorLinks` 擴充 `yt-lockup-metadata-view-model` 與 `yt-avatar-stack-view-model` 選擇器，防止新版版面影片被誤隱藏。
+- **收合空白網格行 (`syncGridRowVisibility`)**：為 `ytd-rich-grid-row` 自動切換 `.yt-org-empty-row`（不搬移 Polymer 子節點），消除隱藏全部卡片後的大片空白留白。
+
+### ⚡ 增量過濾與底部智能續載效能重構 (Performance & UX)
+- **增量 $O(\Delta N)$ 動態牆過濾 + `WeakMap` 元資料快取**：
+  - 以 `cardEvalCache`（`WeakMap`）取代寫入 9 個 `card.dataset.ytOrg*` 屬性並快取 `isWatched` 狀態。
+  - 重構 `setupFeedObserver()`（保留防抖機制）與 `applyFeedFilters()`，正常向下滾動僅處理新增／待水合／未看變更卡片（1,500 張既有卡片下連續 20×30 張增量掃描僅耗時 **`6.38ms`**，既有卡片重複查詢 **`0`** 次），徹底消除滾動越深越卡頓的主線程阻塞。
+- **底部感知智能續載引擎與進度狀態列 (`#yt-org-feed-pump-status`)**：
+  - 取代原 `visibleCardsCount >= 6` 即停機的舊設計，改用 `IntersectionObserver`（`rootMargin: '600px 0px'`）限定掃描目前可見訂閱容器內之 `ytd-continuation-item-renderer`（避開背景 `[hidden]` SPA 頁），支援首屏（目標 8 部／上限 10 批）與滾底波次續載（每波 +6 部／上限 8 批）。
+  - 具備 Spinner 載入感知（`1500ms` 等待不浪費配額）、`2500ms` 停滯熔斷（最多連續 2 次）及非搶佔式觸發；底部顯示即時掃描批數與影片數，並提供「暫停掃描 / 繼續掃描更多 / 檢視全部動態」控制按鈕。
+- **消除自我設定回聲與雙重初始化**：加入 `500ms` `suppressSettingsOnlyEchoUntil` 抑制本地設定寫入引發的冗餘側邊欄／篩選列重建（跨分頁／彈窗變更照常即時同步），並以 `80ms` `schedulePageUpdate()` 合併連續 SPA 導航事件與修復 `Alt+0..9` 快捷鍵即時高亮側邊欄。
+
+### 🧪 測試驗證 (Tests)
+- 新增 `test/test_feed_scroll_perf.js`（涵蓋 F-01～F-06 靜態合約、延遲水合還原、跨分組切換、空行收合、底部續載狀態機、回聲抑制及 1,500 卡增量效能基準），並納入 `npm test` 強制把關。
+
+---
+
 ## [1.4.1] - 2026-11-29
 
 ### 🐛 關鍵修復與訂閱同步增強 (Fixed & Added)

@@ -5,7 +5,10 @@
 
 /* Elements hidden by filter */
 .yt-org-hidden,
+.yt-org-hidden-shelf,
 .yt-org-hidden-card,
+.yt-org-card-hidden,
+.yt-org-empty-row,
 .yt-org-hidden-watched,
 .yt-org-hidden-shorts,
 .yt-org-hidden-nonlive,
@@ -633,6 +636,80 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Feed Continuation Pump Bottom Status Bar */
+#yt-org-feed-pump-status,
+.yt-org-feed-pump-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 18px;
+  margin: 16px 24px 8px 24px;
+  border-radius: 12px;
+  border: 1px solid var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.12));
+  background: var(--yt-spec-badge-chip-background, rgba(0, 0, 0, 0.04));
+  color: var(--yt-spec-text-primary, #0f0f0f);
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+html[dark] #yt-org-feed-pump-status,
+html[dark] .yt-org-feed-pump-status {
+  border-color: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.14));
+  background: var(--yt-spec-badge-chip-background, rgba(255, 255, 255, 0.06));
+  color: var(--yt-spec-text-primary, #f1f1f1);
+}
+
+.yt-org-pump-status-text {
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.yt-org-pump-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.yt-org-pump-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 14px;
+  border-radius: 18px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 0.2s, opacity 0.2s, border-color 0.2s;
+  white-space: nowrap;
+}
+
+.yt-org-pump-btn-primary {
+  background: #ff0033;
+  color: #ffffff;
+}
+
+.yt-org-pump-btn-primary:hover {
+  background: #cc0000;
+}
+
+.yt-org-pump-btn-secondary {
+  background: transparent;
+  border-color: var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.18));
+  color: inherit;
+}
+
+html[dark] .yt-org-pump-btn-secondary {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.yt-org-pump-btn-secondary:hover {
+  background: rgba(128, 128, 128, 0.16);
 }
 
 /* Feed Empty State */
