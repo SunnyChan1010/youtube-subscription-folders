@@ -1,11 +1,11 @@
 {
   "name": "youtube-subscription-folders",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "YouTube 訂閱分組管理 (Subscription Folders) Chrome 擴充功能",
   "private": true,
   "scripts": {
     "lint:rules": "node scripts/audit_code_rules.js",
-    "test": "node scripts/audit_code_rules.js && node test/test_v110_features.js && node test/test_audit_roadmap_fixes.js && node test/test_v140_features.js && node test/test_subscription_sync.js && node test/test_perf_benchmarks.js && node test/test_feed_scroll_perf.js",
+    "test": "node scripts/audit_code_rules.js && node test/test_v110_features.js && node test/test_audit_roadmap_fixes.js && node test/test_v140_features.js && node test/test_subscription_sync.js && node test/test_perf_benchmarks.js && node test/test_feed_scroll_perf.js && node test/test_storage_invariants.js && node test/test_feed_filter_bar_v2.js && node test/test_audit_v143_hardening.js",
     "install:hooks": "node scripts/install_hooks.js",
     "release": "node scripts/release.js"
   },

@@ -44,8 +44,70 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnCloudSync = document.getElementById('btn-cloud-sync');
   const btnAutoCategorize = document.getElementById('btn-auto-categorize');
   const btnSyncSubscriptions = document.getElementById('btn-sync-subscriptions');
+  const btnMoreTools = document.getElementById('btn-more-tools');
+  const moreToolsMenu = document.getElementById('more-tools-menu');
   let isSyncingSubscriptions = false;
   let lastSyncDiagnostic = '';
+
+  if (btnMoreTools && moreToolsMenu) {
+    let focusFirstItemOnOpen = false;
+    const getMenuItems = () => Array.from(moreToolsMenu.querySelectorAll('.opt-menu-item:not(:disabled)'));
+
+    moreToolsMenu.addEventListener('toggle', (e) => {
+      const isOpen = e.newState === 'open';
+      btnMoreTools.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      if (isOpen && focusFirstItemOnOpen) {
+        focusFirstItemOnOpen = false;
+        const firstItem = getMenuItems()[0];
+        if (firstItem) firstItem.focus();
+      }
+    });
+
+    btnMoreTools.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (!moreToolsMenu.matches(':popover-open')) {
+          focusFirstItemOnOpen = true;
+          if (typeof moreToolsMenu.showPopover === 'function') {
+            moreToolsMenu.showPopover({ source: btnMoreTools });
+          }
+        } else {
+          const firstItem = getMenuItems()[0];
+          if (firstItem) firstItem.focus();
+        }
+      }
+    });
+
+    moreToolsMenu.addEventListener('click', (e) => {
+      if (e.target.closest('.opt-menu-item') && typeof moreToolsMenu.hidePopover === 'function') {
+        moreToolsMenu.hidePopover();
+      }
+    });
+
+    if (!('focusGroup' in HTMLElement.prototype)) {
+      const menuGroup = moreToolsMenu.querySelector('[focusgroup~="menu"]');
+      if (menuGroup) {
+        menuGroup.setAttribute('role', 'menu');
+        getMenuItems().forEach(item => item.setAttribute('role', 'menuitem'));
+        menuGroup.addEventListener('keydown', (e) => {
+          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+          const items = getMenuItems();
+          if (items.length === 0) return;
+          const current = items.indexOf(document.activeElement);
+          let next = 0;
+          if (e.key === 'End') {
+            next = items.length - 1;
+          } else if (e.key === 'ArrowUp') {
+            next = current >= 0 ? (current - 1 + items.length) % items.length : items.length - 1;
+          } else if (e.key === 'ArrowDown') {
+            next = current >= 0 ? (current + 1) % items.length : 0;
+          }
+          e.preventDefault();
+          items[next].focus({ preventScroll: true });
+        });
+      }
+    }
+  }
 
   // Bulk Action Bar Elements
   const bulkActionBar = document.getElementById('bulk-action-bar');
@@ -128,18 +190,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!url) return '#';
     const trimmed = String(url).trim();
     if (!trimmed || trimmed === '#') return '#';
-    if (/^\/\//.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
+    if (/^[/\\]{2}/.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
       return '#';
     }
     if (typeof YTFolderUtils !== 'undefined' && YTFolderUtils && typeof YTFolderUtils.sanitizeUrl === 'function') {
       return YTFolderUtils.sanitizeUrl(trimmed);
     }
-    if (trimmed.startsWith('/')) {
+    if (/^\/(?![/\\])[^\s\\<>'"`\x00-\x1F]*$/.test(trimmed)) {
       return escapeHtml(trimmed);
     }
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '#';
         const host = parsed.hostname.toLowerCase();
         if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
           return escapeHtml(trimmed);
@@ -158,8 +221,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (!url || typeof url !== 'string') return '';
     let trimmed = url.trim();
-    if (/[\s<>"'`]/.test(trimmed)) return '';
-    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\]/.test(trimmed)) return '';
+    if (trimmed === DEFAULT_AVATAR) {
       return trimmed;
     }
     if (/^\/\/(?:yt3\.googleusercontent\.com|yt3\.ggpht\.com)\//i.test(trimmed)) {
@@ -168,6 +231,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '';
         const host = parsed.hostname.toLowerCase();
         const allowedHosts = ['yt3.ggpht.com', 'yt3.googleusercontent.com', 'lh3.googleusercontent.com', 'ytimg.com', 'youtube.com', 'gstatic.com'];
         if (allowedHosts.some(h => host === h || host.endsWith('.' + h))) {
@@ -687,7 +751,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       <input type="checkbox" class="channel-card-checkbox" data-channel-key="${escapeHtml(chKey)}" ${selectedChannelKeys.has(chKey) ? 'checked' : ''} style="cursor: pointer; margin-right: 2px;" />
       <img class="channel-card-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" loading="lazy" decoding="async" alt="" />
       <div class="channel-card-info">
-        <a class="channel-card-title" href="${sanitizeUrl(chUrl)}" target="_blank" title="在 YouTube 開啟此頻道">${escapeHtml(ch.name || ch.handle || ch.id)}</a>
+        <a class="channel-card-title" href="${sanitizeUrl(chUrl)}" target="_blank" rel="noopener noreferrer" title="在 YouTube 開啟此頻道">${escapeHtml(ch.name || ch.handle || ch.id)}</a>
         <div class="channel-card-handle">${escapeHtml(ch.handle || ch.id)}</div>
       </div>
       ${actionsHtml}

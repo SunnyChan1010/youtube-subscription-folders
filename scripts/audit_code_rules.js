@@ -404,6 +404,18 @@ if (!/(!sender\s*\|\|\s*sender\.id\s*!==\s*chrome\.runtime\.id|sender\?\.id\s*!=
   recordError('Rule 10 - AppSec Hardening', 'scripts/content.js', null, 'content.js must enforce fail-closed sender verification (!sender || sender.id !== chrome.runtime.id or sender?.id !== chrome.runtime.id).');
 }
 
+if (Array.isArray(manifestJson.permissions) && manifestJson.permissions.includes('tabs')) {
+  recordError('Rule 10 - Least Privilege', 'manifest.json', null, 'manifest.json must not request broad "tabs" permission; scope tabs.query to host_permissions.');
+}
+
+if (/setInterval\s*\([\s\S]{0,120}runPeriodicDomCheck/.test(contentJsContent)) {
+  recordError('Rule 8 - Performance', 'scripts/content.js', null, 'content.js must not run unconditional setInterval polling for runPeriodicDomCheck.');
+}
+
+if (!storageJsContent.includes('STORAGE_SET_FAILED') || !storageJsContent.includes('navigator.locks')) {
+  recordError('Rule 7 - Reliability', 'scripts/storage.js', null, 'storage.js must enforce chrome.runtime.lastError rejection and cross-context navigator.locks mutex.');
+}
+
 // ---------------------------------------------------------------------------
 // Summary & Exit
 // ---------------------------------------------------------------------------

@@ -97,12 +97,53 @@ const ALLOWED_AVATAR_HOSTS = [
 ];
 
 function isSafeRegexPattern(pattern, flags = '') {
-  if (!pattern || typeof pattern !== 'string' || pattern.length > 120) return false;
+  if (!pattern || typeof pattern !== 'string' || pattern.length > 80) return false;
   if (flags && !/^[imu]{0,3}$/.test(flags)) return false;
-  if (/\([^()]*[+*?][^()]*\)\s*[+*?{]/.test(pattern) || /(\([^)]*[+*?}]\)[+*?{])|(\.\*){3,}/.test(pattern)) {
-    return false;
+  if (/\\[1-9]|\\[k]<|\(\?[=!<]/.test(pattern)) return false;
+
+  const stack = [];
+  let inCharClass = false;
+  let totalQuantifiers = 0;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[' && !inCharClass) {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === ']' && inCharClass) {
+      inCharClass = false;
+      continue;
+    }
+    if (inCharClass) continue;
+
+    if (ch === '(') {
+      if (stack.length >= 3) return false;
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+    } else if (ch === '|') {
+      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+    } else if (ch === ')') {
+      if (stack.length === 0) return false;
+      const frame = stack.pop();
+      const next = pattern[i + 1];
+      const groupIsQuantified = next === '*' || next === '+' || next === '?' || next === '{';
+      if (groupIsQuantified && (frame.hasQuantifier || frame.hasAlternation)) {
+        return false;
+      }
+      if (stack.length > 0 && (frame.hasQuantifier || groupIsQuantified)) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+    } else if (ch === '*' || ch === '+' || ch === '{') {
+      totalQuantifiers++;
+      if (totalQuantifiers > 4) return false;
+      if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+    }
   }
-  return true;
+  return !inCharClass && stack.length === 0;
 }
 
 function escapeHtml(str) {
@@ -119,10 +160,10 @@ function sanitizeUrl(url) {
   if (!url) return '#';
   const trimmed = String(url).trim();
   if (!trimmed || trimmed === '#') return '#';
-  if (/^\/\//.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
+  if (/^[/\\]{2}/.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
     return '#';
   }
-  if (trimmed.startsWith('/')) {
+  if (/^\/(?![/\\])[^\s\\<>'"`\x00-\x1F]*$/.test(trimmed)) {
     return escapeHtml(trimmed);
   }
   if (/^https?:\/\//i.test(trimmed)) {
@@ -142,8 +183,8 @@ function sanitizeUrl(url) {
 function sanitizeAvatarUrl(url) {
   if (!url || typeof url !== 'string') return '';
   let trimmed = url.trim();
-  if (!trimmed || /[\s<>"'`]/.test(trimmed)) return '';
-  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+  if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\]/.test(trimmed)) return '';
+  if (trimmed === YT_DEFAULT_AVATAR) {
     return trimmed;
   }
   if (/^\/\/(?:yt3\.googleusercontent\.com|yt3\.ggpht\.com)\//i.test(trimmed)) {

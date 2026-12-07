@@ -23,6 +23,7 @@ const YTFolderStorage = (() => {
     selectedFeedFolderIds: [],
     mutedFeedFolderIds: [],
     feedDurationFilter: 'all',
+    feedFilterExpanded: false,
     expandedFolders: {},
     dismissedOnboarding: false,
     seededDefaultKeywords: false
@@ -71,12 +72,44 @@ const YTFolderStorage = (() => {
     if (typeof globalThis !== 'undefined' && globalThis.YTFolderUtils && typeof globalThis.YTFolderUtils.isSafeRegexPattern === 'function') {
       return globalThis.YTFolderUtils.isSafeRegexPattern(pattern, flags);
     }
-    if (!pattern || typeof pattern !== 'string' || pattern.length > 120) return false;
+    if (!pattern || typeof pattern !== 'string' || pattern.length > 80) return false;
     if (flags && !/^[imu]{0,3}$/.test(flags)) return false;
-    if (/\([^()]*[+*?][^()]*\)\s*[+*?{]/.test(pattern) || /(\([^)]*[+*?}]\)[+*?{])|(\.\*){3,}/.test(pattern)) {
-      return false;
+    if (/\\[1-9]|\\[k]<|\(\?[=!<]/.test(pattern)) return false;
+
+    const stack = [];
+    let inCharClass = false;
+    let totalQuantifiers = 0;
+
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
+      if (ch === '\\') { i++; continue; }
+      if (ch === '[' && !inCharClass) { inCharClass = true; continue; }
+      if (ch === ']' && inCharClass) { inCharClass = false; continue; }
+      if (inCharClass) continue;
+
+      if (ch === '(') {
+        if (stack.length >= 3) return false;
+        stack.push({ hasQuantifier: false, hasAlternation: false });
+      } else if (ch === '|') {
+        if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      } else if (ch === ')') {
+        if (stack.length === 0) return false;
+        const frame = stack.pop();
+        const next = pattern[i + 1];
+        const groupIsQuantified = next === '*' || next === '+' || next === '?' || next === '{';
+        if (groupIsQuantified && (frame.hasQuantifier || frame.hasAlternation)) {
+          return false;
+        }
+        if (stack.length > 0 && (frame.hasQuantifier || groupIsQuantified)) {
+          stack[stack.length - 1].hasQuantifier = true;
+        }
+      } else if (ch === '*' || ch === '+' || ch === '{') {
+        totalQuantifiers++;
+        if (totalQuantifiers > 4) return false;
+        if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+      }
     }
-    return true;
+    return !inCharClass && stack.length === 0;
   }
 
   const COMPILED_REGEX_CACHE = new Map();
@@ -117,10 +150,16 @@ const YTFolderStorage = (() => {
   }
 
   function sanitizeAvatarUrl(url) {
+    if (typeof YTFolderUtils !== 'undefined' && YTFolderUtils && typeof YTFolderUtils.sanitizeAvatarUrl === 'function') {
+      return YTFolderUtils.sanitizeAvatarUrl(url);
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.YTFolderUtils && typeof globalThis.YTFolderUtils.sanitizeAvatarUrl === 'function') {
+      return globalThis.YTFolderUtils.sanitizeAvatarUrl(url);
+    }
     if (!url || typeof url !== 'string') return '';
     let trimmed = url.trim();
-    if (!trimmed || /[\s<>"'`]/.test(trimmed)) return '';
-    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\]/.test(trimmed)) return '';
+    if (typeof YT_DEFAULT_AVATAR !== 'undefined' && trimmed === YT_DEFAULT_AVATAR) {
       return trimmed;
     }
     if (/^\/\/(?:yt3\.googleusercontent\.com|yt3\.ggpht\.com)\//i.test(trimmed)) {
@@ -195,7 +234,7 @@ const YTFolderStorage = (() => {
   function sanitizeSettings(incoming) {
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return {};
     const clean = {};
-    const validKeys = ['hideWatched', 'hideShorts', 'onlyLive', 'onlyShowLive', 'showInSidebar', 'showFeedFilter', 'activeFeedFolderId', 'expandedFolders', 'dismissedOnboarding', 'seededDefaultKeywords'];
+    const validKeys = ['hideWatched', 'hideShorts', 'onlyLive', 'onlyShowLive', 'showInSidebar', 'showFeedFilter', 'activeFeedFolderId', 'feedFilterExpanded', 'expandedFolders', 'dismissedOnboarding', 'seededDefaultKeywords'];
     for (const key of validKeys) {
       if (Object.prototype.hasOwnProperty.call(incoming, key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
         if (key === 'expandedFolders') {
@@ -240,24 +279,39 @@ const YTFolderStorage = (() => {
     return clean;
   }
 
-  // Strict FIFO async mutex lock to prevent concurrent Read-Modify-Write race conditions
+  // Cross-context mutex via Web Locks API (with FIFO Promise fallback for Node.js tests)
   let storageMutex = Promise.resolve();
 
   function withStorageLock(taskFn) {
+    if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+      return navigator.locks.request('yt_folders_storage_lock', { mode: 'exclusive' }, () => taskFn());
+    }
     const next = storageMutex.then(() => taskFn(), () => taskFn());
     storageMutex = next.catch(() => {});
     return next;
   }
 
   async function getRaw(keys) {
-    return new Promise((resolve) => {
-      chrome.storage.local.get(keys, (res) => resolve(res || {}));
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.get(keys, (res) => {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+          reject(new Error(`STORAGE_GET_FAILED: ${chrome.runtime.lastError.message}`));
+        } else {
+          resolve(res || {});
+        }
+      });
     });
   }
 
   async function setRaw(items) {
-    return new Promise((resolve) => {
-      chrome.storage.local.set(items, () => resolve(true));
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.set(items, () => {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+          reject(new Error(`STORAGE_SET_FAILED: ${chrome.runtime.lastError.message}`));
+        } else {
+          resolve(true);
+        }
+      });
     });
   }
 
@@ -2285,9 +2339,16 @@ const YTFolderStorage = (() => {
         const existingFolders = await _getFoldersUnlocked();
         const existingChannels = await _getChannelsUnlocked();
 
+        // Pre-index existing folders by normalized name for O(1) merge lookup (avoids O(F_in * F_ex) regex scans)
         const mergedFoldersMap = new Map();
+        const mergedFoldersByName = new Map();
         existingFolders.forEach(f => {
-          mergedFoldersMap.set(f.id, { ...f, channels: [...(f.channels || [])] });
+          const cloned = { ...f, channels: [...(f.channels || [])] };
+          mergedFoldersMap.set(f.id, cloned);
+          const normName = normalizeFolderIconAndName(f.name || '', f.icon).name.toLowerCase();
+          if (normName && !mergedFoldersByName.has(normName)) {
+            mergedFoldersByName.set(normName, cloned);
+          }
         });
 
         incomingFolders.forEach((f, idx) => {
@@ -2308,9 +2369,7 @@ const YTFolderStorage = (() => {
             }
           } else {
             const incNormName = normalizeFolderIconAndName(f.name || '', f.icon).name.toLowerCase();
-            const matchByName = Array.from(mergedFoldersMap.values()).find(ex =>
-              normalizeFolderIconAndName(ex.name || '', ex.icon).name.toLowerCase() === incNormName
-            );
+            const matchByName = incNormName ? mergedFoldersByName.get(incNormName) : null;
             if (matchByName) {
               matchByName.channels = [...matchByName.channels, ...(f.channels || [])];
               if (incKw.length > 0) {
@@ -2318,7 +2377,11 @@ const YTFolderStorage = (() => {
                 matchByName.autoKeywords = Array.from(new Set([...exKw, ...incKw])).slice(0, 100);
               }
             } else {
-              mergedFoldersMap.set(safeFId, { ...f, id: safeFId, autoKeywords: incKw.slice(0, 100), channels: [...(f.channels || [])] });
+              const created = { ...f, id: safeFId, autoKeywords: incKw.slice(0, 100), channels: [...(f.channels || [])] };
+              mergedFoldersMap.set(safeFId, created);
+              if (incNormName && !mergedFoldersByName.has(incNormName)) {
+                mergedFoldersByName.set(incNormName, created);
+              }
             }
           }
         });
@@ -2409,38 +2472,104 @@ const YTFolderStorage = (() => {
 
   const SYNC_META_KEY = 'yt_sync_meta';
   const CHUNK_PREFIX = 'yt_sync_c_';
-  const CHUNK_SIZE = 6000;
+  const MAX_CHUNK_UTF8_BYTES = 7000;
+  const MAX_SYNC_TOTAL_BYTES = 95000;
+  const MAX_SYNC_CHUNKS = 32;
   const LEGACY_SYNC_KEY = 'yt_folders_sync_skeleton';
+  const SHARED_UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  function _measureUtf8Bytes(str) {
+    if (SHARED_UTF8_ENCODER) {
+      return SHARED_UTF8_ENCODER.encode(str).length;
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.byteLength(str, 'utf8');
+    }
+    return unescape(encodeURIComponent(str)).length;
+  }
+
+  /**
+   * Zero-allocation O(N) UTF-8 + JSON-escape byte-accurate chunker.
+   * Computes exact serialized UTF-8 byte cost per Unicode code point via arithmetic
+   * (avoiding per-char JSON.stringify + TextEncoder allocations) and slices `str`
+   * directly on code point boundaries so Emoji surrogate pairs are never split.
+   */
+  function _splitUtf8SafeChunks(str, maxBytes) {
+    const chunks = [];
+    const len = str.length;
+    if (len === 0) return [''];
+
+    let chunkStart = 0;
+    let currentBytes = 0;
+
+    for (let i = 0; i < len; ) {
+      const cp = str.codePointAt(i);
+      const step = cp > 0xFFFF ? 2 : 1;
+      let chBytes;
+
+      if (cp <= 0x7F) {
+        if (cp === 0x22 || cp === 0x5C) {
+          chBytes = 2; // \" or \\
+        } else if (cp < 0x20) {
+          chBytes = (cp === 0x08 || cp === 0x09 || cp === 0x0A || cp === 0x0C || cp === 0x0D) ? 2 : 6;
+        } else {
+          chBytes = 1;
+        }
+      } else if (cp <= 0x7FF) {
+        chBytes = 2;
+      } else if (cp <= 0xFFFF) {
+        chBytes = 3; // CJK BMP characters
+      } else {
+        chBytes = 4; // Surrogate pair (Emoji)
+      }
+
+      if (currentBytes + chBytes > maxBytes && i > chunkStart) {
+        chunks.push(str.slice(chunkStart, i));
+        chunkStart = i;
+        currentBytes = chBytes;
+      } else {
+        currentBytes += chBytes;
+      }
+      i += step;
+    }
+
+    if (chunkStart < len || chunks.length === 0) {
+      chunks.push(str.slice(chunkStart));
+    }
+    return chunks;
+  }
 
   async function _writeSyncSkeleton(skeleton) {
     const json = JSON.stringify(skeleton);
-    const chunkCount = Math.max(1, Math.ceil(json.length / CHUNK_SIZE));
+    const totalUtf8Bytes = _measureUtf8Bytes(json);
+    if (totalUtf8Bytes > MAX_SYNC_TOTAL_BYTES) {
+      throw new Error(`SYNC_QUOTA_EXCEEDED: ${totalUtf8Bytes} bytes exceeds ${MAX_SYNC_TOTAL_BYTES}`);
+    }
 
-    // Clean up obsolete chunks if previous payload had more chunks
+    let prevChunks = 0;
     try {
-      const prevMeta = await new Promise(resolve => {
-        chrome.storage.sync.get([SYNC_META_KEY], (res) => resolve(res || {}));
-      });
-      const prevChunks = prevMeta?.[SYNC_META_KEY]?.chunks;
-      const obsoleteKeys = [];
-      if (typeof prevChunks === 'number' && prevChunks > chunkCount) {
-        for (let i = chunkCount; i < prevChunks; i++) {
-          obsoleteKeys.push(`${CHUNK_PREFIX}${i}`);
-        }
-      }
-      if (json.length > 7500) {
-        obsoleteKeys.push(LEGACY_SYNC_KEY);
-      }
-      if (obsoleteKeys.length > 0 && typeof chrome.storage.sync.remove === 'function') {
-        await new Promise(resolve => {
-          chrome.storage.sync.remove(obsoleteKeys, () => resolve());
+      const prevMeta = await new Promise((resolve, reject) => {
+        chrome.storage.sync.get([SYNC_META_KEY], (res) => {
+          if (chrome.runtime?.lastError) reject(chrome.runtime.lastError);
+          else resolve(res || {});
         });
+      });
+      if (Number.isInteger(prevMeta?.[SYNC_META_KEY]?.chunks)) {
+        prevChunks = prevMeta[SYNC_META_KEY].chunks;
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn('[YTFolderStorage] Failed to read previous sync metadata:', err);
+    }
+
+    const chunks = _splitUtf8SafeChunks(json, MAX_CHUNK_UTF8_BYTES);
+    const chunkCount = chunks.length;
+    if (chunkCount > MAX_SYNC_CHUNKS) {
+      throw new Error(`SYNC_CHUNK_LIMIT_EXCEEDED: ${chunkCount} chunks exceeds ${MAX_SYNC_CHUNKS}`);
+    }
 
     const items = {
       [SYNC_META_KEY]: {
-        version: 1,
+        version: 2,
         timestamp: skeleton.timestamp || Date.now(),
         chunks: chunkCount,
         folderCount: skeleton.folders ? skeleton.folders.length : 0,
@@ -2448,32 +2577,56 @@ const YTFolderStorage = (() => {
       }
     };
     for (let i = 0; i < chunkCount; i++) {
-      items[`${CHUNK_PREFIX}${i}`] = json.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+      items[`${CHUNK_PREFIX}${i}`] = chunks[i];
     }
-    // Also store in legacy key for backwards compatibility if within 7500 bytes
-    if (json.length <= 7500) {
-      items[LEGACY_SYNC_KEY] = skeleton;
-    }
+
+    // 1. Write new chunks and metadata atomically BEFORE removing any obsolete keys
     await new Promise((resolve, reject) => {
       chrome.storage.sync.set(items, () => {
         if (chrome.runtime?.lastError) reject(chrome.runtime.lastError);
         else resolve();
       });
     });
+
+    // 2. Only after set() succeeds, clean up obsolete trailing chunks & deprecated legacy key
+    const obsoleteKeys = [LEGACY_SYNC_KEY];
+    if (prevChunks > chunkCount) {
+      for (let i = chunkCount; i < Math.min(prevChunks, MAX_SYNC_CHUNKS); i++) {
+        obsoleteKeys.push(`${CHUNK_PREFIX}${i}`);
+      }
+    }
+    if (obsoleteKeys.length > 0 && typeof chrome.storage.sync.remove === 'function') {
+      try {
+        await new Promise((resolve, reject) => {
+          chrome.storage.sync.remove(obsoleteKeys, () => {
+            if (chrome.runtime?.lastError) reject(chrome.runtime.lastError);
+            else resolve();
+          });
+        });
+      } catch (err) {
+        console.warn('[YTFolderStorage] Non-fatal error cleaning obsolete sync keys:', err);
+      }
+    }
   }
 
   async function _readSyncSkeleton() {
-    const meta = await new Promise(resolve => {
-      chrome.storage.sync.get([SYNC_META_KEY, LEGACY_SYNC_KEY], (res) => resolve(res || {}));
+    const meta = await new Promise((resolve, reject) => {
+      chrome.storage.sync.get([SYNC_META_KEY, LEGACY_SYNC_KEY], (res) => {
+        if (chrome.runtime?.lastError) reject(chrome.runtime.lastError);
+        else resolve(res || {});
+      });
     });
-    if (meta && meta[SYNC_META_KEY] && typeof meta[SYNC_META_KEY].chunks === 'number') {
-      const numChunks = meta[SYNC_META_KEY].chunks;
-      const keys = Array.from({ length: numChunks }, (_, i) => `${CHUNK_PREFIX}${i}`);
-      const chunksData = await new Promise(resolve => {
-        chrome.storage.sync.get(keys, (res) => resolve(res || {}));
+    const rawNumChunks = meta?.[SYNC_META_KEY]?.chunks;
+    if (Number.isInteger(rawNumChunks) && rawNumChunks >= 1 && rawNumChunks <= MAX_SYNC_CHUNKS) {
+      const keys = Array.from({ length: rawNumChunks }, (_, i) => `${CHUNK_PREFIX}${i}`);
+      const chunksData = await new Promise((resolve, reject) => {
+        chrome.storage.sync.get(keys, (res) => {
+          if (chrome.runtime?.lastError) reject(chrome.runtime.lastError);
+          else resolve(res || {});
+        });
       });
       let fullJson = '';
-      for (let i = 0; i < numChunks; i++) {
+      for (let i = 0; i < rawNumChunks; i++) {
         fullJson += chunksData[`${CHUNK_PREFIX}${i}`] || '';
       }
       try {

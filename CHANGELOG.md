@@ -4,6 +4,27 @@
 
 ---
 
+## [1.4.3] - 2026-12-07
+
+### ✨ 訂閱動態牆頂部篩選列 v2：混合工作台重構 (UX & UI)
+- **雙列吸頂混合工作台 (`scripts/content.js` / `styles/content.css` / `scripts/storage.js`)**：
+  - 外層 `#yt-org-feed-filter-container` 改為 `position: sticky`（`top: var(--ytd-masthead-height, 56px)`），掛載時自動將上層非捲動 `overflow: hidden` 容器轉換為 `overflow: clip` 防止吸頂失效，並完整支援 YouTube 淺色與深色（`html[dark]`）主題。
+  - **Row 1（精簡控制列）**：整合「📁 全部資料夾 (N)」選擇器按鈕、動態標題／頻道即時搜尋框、`篩選條件 (N)` 收斂按鈕（帶啟用計數徽章）、`展開全列 / 收合單列` 原位切換按鈕（狀態以 `feedFilterExpanded` 持久化）與一鍵 `重設` 按鈕。
+  - **Row 2（全寬分組軌道 / 多列展開雲）**：隱藏原生細捲軸（`scrollbar-width: none`），改用左右圓形捲動箭頭（`‹` / `›`）、動態 Alpha `mask-image` 邊緣淡出與桌面滑鼠滾輪橫向捲動（自動保留觸控板 `deltaX` 手勢並於起迄邊界透傳垂直捲動）；單列收合時長雙語分組名稱適度截斷省略，點擊展開全列即時切換為多列晶片雲顯示全名。
+  - **Row 3（動態生效條件列 `#yt-org-active-pills-row`）**：套用任何篩選或屏蔽時即時浮現，支援單項 `×` 移除與「重設全部」，並維持本地自我設定回聲抑制（不重建 `#yt-org-feed-filter-bar`）。
+  - **原生 Top Layer Popover（`popover="auto"` 含相容降級）**：新增可即時搜尋（含 CJK IME 組字防護）、支援左側 Checkbox 多選聯集與右側 `⊘` 屏蔽的資料夾選擇器（`#yt-org-popover-folders`），以及收斂片長下拉選單與「隱藏已看／隱藏 Shorts／僅看直播」開關的篩選條件面板（`#yt-org-popover-filters`），同時保留主列晶片 `Ctrl/Shift+點擊` 多選與右鍵／`Alt+點擊` 屏蔽。
+
+### 🛡️ 安全加固、穩定性與架構最佳化 (Security & Hardening)
+- **ReDoS 狀態機防護 (`initial_data.js` / `storage.js`)**：升級 `isSafeRegexPattern()` 攔截巢狀量詞、重疊交替與回溯繞過模式（`< 5ms` 內拒絕）。
+- **`chrome.storage.sync` UTF-8 分片與原子安全 (`storage.js`)**：精確計算中文字／Emoji UTF-8 位元組上限（`< 8192 bytes`），且寫入失敗時絕不預先刪除舊分片備份；`withStorageLock` 整合 Web Locks API (`navigator.locks`) 跨 Context 互斥鎖並正確傳遞 `chrome.runtime.lastError`。
+- **URL 與頭像消毒強化 (`initial_data.js` / `storage.js`)**：`sanitizeUrl()` 阻擋 `/\evil.com` 反斜線 Open Redirect 與含帳密 URL；`sanitizeAvatarUrl()` 僅允許內建 `YT_DEFAULT_AVATAR` SVG 並設 2048 字元上限。
+- **最小權限與頁面防護 (`manifest.json` / `youtube_api.js` / `content.js` / `options/*`)**：移除 `manifest.json` 非必要 `tabs` 權限；強化 `isYouTubePageContext()` 嚴格 Hostname 驗證與 `CANONICAL_CHANNEL_ID_RE` IPC 校驗；移除無條件 `setInterval` 輪詢；優化管理後台版面與外部連結 `rel="noopener noreferrer"`。
+
+### 🧪 測試驗證 (Tests)
+- 新增 `test/test_feed_filter_bar_v2.js`、`test/test_audit_v143_hardening.js` 與 `test/test_storage_invariants.js` 並納入 `npm test`（全部 10 大測試套件與 SAST Rules 1–10 100% 通過）。
+
+---
+
 ## [1.4.2] - 2026-11-29
 
 ### 🐛 動態牆分組過濾與無限滾動核心修復 (Fixed)

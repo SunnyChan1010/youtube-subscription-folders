@@ -33,14 +33,22 @@
     activeFeedFolderId: 'all',
     selectedFeedFolderIds: [],
     mutedFeedFolderIds: [],
-    feedDurationFilter: 'all'
+    feedDurationFilter: 'all',
+    feedFilterExpanded: false
   };
   let activeFilterFolderId = 'all';
   let selectedFilterFolderIds = new Set();
   let mutedFilterFolderIds = new Set();
   let feedSearchQuery = '';
   let feedDurationFilter = 'all';
+  let feedFilterExpanded = false;
   let feedSearchDebounceTimer = null;
+  let feedChipsResizeObserver = null;
+  let folderPickerSearchQuery = '';
+  let feedFoldersPopoverEl = null;
+  let feedFiltersPopoverEl = null;
+  let feedPopoverListenersBound = false;
+  let feedNavigateStartBound = false;
   let feedObserver = null;
   let observedFeedContentsEl = null;
   let isFilterRafScheduled = false;
@@ -120,6 +128,21 @@
     ]
   };
 
+  // Pre-joined selector strings & pre-compiled RegExps for hot card-evaluation paths
+  const JOINED_SELECTORS = {
+    videoCards: YT_DOM_SELECTORS.videoCards.join(', '),
+    shelfSections: YT_DOM_SELECTORS.shelfSections.join(', '),
+    authorLinks: YT_DOM_SELECTORS.authorLinks.join(', '),
+    continuation: YT_DOM_SELECTORS.continuation.join(', '),
+    gridRow: YT_DOM_SELECTORS.gridRow.join(', ')
+  };
+  const DURATION_BADGE_SELECTOR =
+    'ytd-thumbnail-overlay-time-status-renderer #text, badge-shape .yt-badge-shape__text, .ytd-thumbnail-overlay-time-status-renderer, yt-thumbnail-overlay-badge-view-model .yt-badge-shape__text';
+  const DURATION_TIME_RE = /^\s*(\d+:)?\d{1,2}:\d{2}\s*$/;
+  const CONTROL_US_RE = /\u001f/g;
+  const CHANNEL_HANDLE_PATH_RE = /\/@([^\/\?]+)/;
+  const CHANNEL_ID_PATH_RE = /\/channel\/([^\/\?]+)/;
+
   const DEFAULT_AVATAR = (typeof YT_DEFAULT_AVATAR !== 'undefined' ? YT_DEFAULT_AVATAR : "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9IiMyODI4MjgiLz48Y2lyY2xlIGN4PSIxMiIgY3k9IjgiIHI9IjMuNiIgZmlsbD0iI2FhYWFhYSIvPjxwYXRoIGQ9Ik0xMiAxMy41Yy0zIDAtNi41IDEuNS02LjUgMy41djEuNWgxM3YtMS41YzAtMi0zLjUtMy41LTYuNS0zLjV6IiBmaWxsPSIjYWFhYWFhIi8+PC9zdmc+");
 
   // Only handle image fallback for our extension's elements with data-default-src to avoid hijacking YouTube thumbnails
@@ -149,18 +172,19 @@
     if (!url) return '#';
     const trimmed = String(url).trim();
     if (!trimmed || trimmed === '#') return '#';
-    if (/^\/\//.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
+    if (/^[/\\]{2}/.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
       return '#';
     }
     if (typeof YTFolderUtils !== 'undefined' && YTFolderUtils && typeof YTFolderUtils.sanitizeUrl === 'function') {
       return YTFolderUtils.sanitizeUrl(trimmed);
     }
-    if (trimmed.startsWith('/')) {
+    if (/^\/(?![/\\])[^\s\\<>'"`\x00-\x1F]*$/.test(trimmed)) {
       return escapeHtml(trimmed);
     }
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '#';
         const host = parsed.hostname.toLowerCase();
         if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
           return escapeHtml(trimmed);
@@ -179,8 +203,8 @@
     }
     if (!url || typeof url !== 'string') return '';
     let trimmed = url.trim();
-    if (/[\s<>"'`]/.test(trimmed)) return '';
-    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\]/.test(trimmed)) return '';
+    if (trimmed === DEFAULT_AVATAR) {
       return trimmed;
     }
     if (/^\/\/(?:yt3\.googleusercontent\.com|yt3\.ggpht\.com)\//i.test(trimmed)) {
@@ -189,6 +213,7 @@
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '';
         const host = parsed.hostname.toLowerCase();
         const allowedHosts = ['yt3.ggpht.com', 'yt3.googleusercontent.com', 'lh3.googleusercontent.com', 'ytimg.com', 'youtube.com', 'gstatic.com'];
         if (allowedHosts.some(h => host === h || host.endsWith('.' + h))) {
@@ -422,6 +447,7 @@
     feedDurationFilter = ['all', 'short', 'medium', 'long'].includes(cachedSettings.feedDurationFilter)
       ? cachedSettings.feedDurationFilter
       : 'all';
+    feedFilterExpanded = Boolean(cachedSettings.feedFilterExpanded);
     if (activeFilterFolderId === 'multi' && selectedFilterFolderIds.size === 0) {
       activeFilterFolderId = 'all';
     }
@@ -1053,6 +1079,144 @@
     );
   }
 
+  function isFeedPopoverOpen(popEl) {
+    if (!popEl) return false;
+    if (popEl.classList.contains('yt-org-popover-open')) return true;
+    if (typeof popEl.matches === 'function') {
+      try {
+        if (popEl.matches(':popover-open')) return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+
+  function closeFeedPopover(popEl) {
+    if (!popEl) return;
+    popEl.classList.remove('yt-org-popover-open');
+    if (typeof popEl.hidePopover === 'function') {
+      try {
+        popEl.hidePopover();
+      } catch (e) {}
+    }
+  }
+
+  function closeAllFeedPopovers() {
+    closeFeedPopover(feedFoldersPopoverEl);
+    closeFeedPopover(feedFiltersPopoverEl);
+  }
+
+  function positionFeedPopover(popEl, anchorEl) {
+    if (!popEl || !anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return;
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const popRect = typeof popEl.getBoundingClientRect === 'function' ? popEl.getBoundingClientRect() : null;
+    const popWidth = (popRect && popRect.width > 0) ? popRect.width : (popEl.offsetWidth || 280);
+    const popHeight = (popRect && popRect.height > 0) ? popRect.height : (popEl.offsetHeight || 260);
+
+    const margin = 8;
+    const gap = 6;
+    let left = anchorRect.left;
+    if (left + popWidth > vw - margin) {
+      left = anchorRect.right - popWidth;
+    }
+    left = Math.max(margin, Math.min(left, Math.max(margin, vw - popWidth - margin)));
+
+    let top = anchorRect.bottom + gap;
+    const spaceBelow = vh - anchorRect.bottom - margin;
+    const spaceAbove = anchorRect.top - margin;
+    if (spaceBelow < popHeight && spaceAbove > spaceBelow) {
+      top = Math.max(margin, anchorRect.top - popHeight - gap);
+    } else {
+      top = Math.max(margin, Math.min(top, Math.max(margin, vh - popHeight - margin)));
+    }
+
+    popEl.style.left = `${Math.round(left)}px`;
+    popEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function openFeedPopover(popEl, anchorEl) {
+    if (!popEl) return;
+    if (popEl === feedFoldersPopoverEl) {
+      closeFeedPopover(feedFiltersPopoverEl);
+    } else if (popEl === feedFiltersPopoverEl) {
+      closeFeedPopover(feedFoldersPopoverEl);
+    }
+
+    if (typeof popEl.showPopover === 'function') {
+      try {
+        popEl.showPopover();
+      } catch (e) {
+        popEl.classList.add('yt-org-popover-open');
+      }
+    } else {
+      popEl.classList.add('yt-org-popover-open');
+    }
+    positionFeedPopover(popEl, anchorEl);
+  }
+
+  function toggleFeedPopover(popEl, anchorEl) {
+    if (!popEl) return;
+    if (isFeedPopoverOpen(popEl)) {
+      closeFeedPopover(popEl);
+    } else {
+      openFeedPopover(popEl, anchorEl);
+    }
+  }
+
+  function ensureStickyAncestorClipping(filterContainer) {
+    if (!filterContainer || typeof window.getComputedStyle !== 'function') return;
+    const supportsClip = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('overflow', 'clip');
+    if (!supportsClip) return;
+
+    let cur = filterContainer.parentElement;
+    while (cur && cur.tagName !== 'HTML' && cur.tagName !== 'BODY') {
+      try {
+        const cs = window.getComputedStyle(cur);
+        if (cs) {
+          const isScrollingY = cs.overflowY === 'auto' || cs.overflowY === 'scroll';
+          const isScrollingX = cs.overflowX === 'auto' || cs.overflowX === 'scroll';
+          if (!isScrollingY && cs.overflowY === 'hidden') {
+            cur.style.overflowY = 'clip';
+          }
+          if (!isScrollingX && cs.overflowX === 'hidden') {
+            cur.style.overflowX = 'clip';
+          }
+        }
+      } catch (e) {}
+      if (cur.tagName === 'YTD-BROWSE') break;
+      cur = cur.parentElement;
+    }
+  }
+
+  function updateChipsRailScrollState() {
+    const bar = document.getElementById('yt-org-feed-filter-bar');
+    if (!bar) return;
+    const railWrap = bar.querySelector('.yt-org-chips-rail-wrap');
+    const rail = bar.querySelector('.yt-org-chips-scroll');
+    if (!railWrap || !rail) return;
+
+    if (feedFilterExpanded) {
+      railWrap.setAttribute('data-scroll-start', '0');
+      railWrap.setAttribute('data-scroll-end', '0');
+      return;
+    }
+
+    const scrollWidth = rail.scrollWidth || 0;
+    const clientWidth = rail.clientWidth || 0;
+    if (scrollWidth <= clientWidth + 2) {
+      railWrap.setAttribute('data-scroll-start', '0');
+      railWrap.setAttribute('data-scroll-end', '0');
+      return;
+    }
+
+    const scrollLeft = rail.scrollLeft || 0;
+    const canScrollLeft = scrollLeft > 2;
+    const canScrollRight = scrollLeft + clientWidth < scrollWidth - 2;
+    railWrap.setAttribute('data-scroll-start', canScrollLeft ? '1' : '0');
+    railWrap.setAttribute('data-scroll-end', canScrollRight ? '1' : '0');
+  }
+
   function teardownFeedFilterAndPump(options) {
     if (options && options.clearHiddenClasses) {
       const clearRoot = lastAppliedFeedRoot || document;
@@ -1079,6 +1243,25 @@
         });
       }
     }
+
+    closeAllFeedPopovers();
+    if (feedFoldersPopoverEl) {
+      feedFoldersPopoverEl.remove();
+      feedFoldersPopoverEl = null;
+    }
+    if (feedFiltersPopoverEl) {
+      feedFiltersPopoverEl.remove();
+      feedFiltersPopoverEl = null;
+    }
+    if (feedChipsResizeObserver) {
+      try { feedChipsResizeObserver.disconnect(); } catch (e) {}
+      feedChipsResizeObserver = null;
+    }
+    if (feedSearchDebounceTimer) {
+      clearTimeout(feedSearchDebounceTimer);
+      feedSearchDebounceTimer = null;
+    }
+    folderPickerSearchQuery = '';
 
     const existingBar = document.getElementById('yt-org-feed-filter-bar');
     if (existingBar) existingBar.remove();
@@ -1144,12 +1327,13 @@
       }
     }
 
+    ensureStickyAncestorClipping(filterContainer);
     renderFeedFilterBar(filterContainer);
     setupFeedObserver(feedGrid);
     applyFeedFilters();
   }
 
-  function updateFeedToggleButtonsUI() {
+  function syncFeedToggleButtonsDOM() {
     const hideWatchedBtn = document.getElementById('yt-org-btn-hide-watched');
     if (hideWatchedBtn) {
       const val = Boolean(cachedSettings.hideWatched);
@@ -1168,9 +1352,89 @@
       onlyLiveBtn.classList.toggle('active', val);
       onlyLiveBtn.innerHTML = `<span>${val ? '🔴 僅顯示直播' : '📡 僅看直播'}</span>`;
     }
+    const durationSelect = document.getElementById('yt-org-feed-duration-select');
+    if (durationSelect && durationSelect.value !== feedDurationFilter) {
+      durationSelect.value = feedDurationFilter;
+    }
+  }
+
+  function updateFeedToggleButtonsUI() {
+    updateFeedFilterControlsUI();
+  }
+
+  function getActiveSelectedFolderIdsList() {
+    if (selectedFilterFolderIds.size > 0) {
+      return Array.from(selectedFilterFolderIds);
+    }
+    if (activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
+      return [activeFilterFolderId];
+    }
+    return [];
+  }
+
+  function getSecondaryFilterCount() {
+    let count = 0;
+    if (feedDurationFilter !== 'all') count++;
+    if (cachedSettings.hideWatched) count++;
+    if (cachedSettings.hideShorts) count++;
+    if (cachedSettings.onlyLive) count++;
+    return count;
+  }
+
+  function commitFeedFilterFolderChange() {
+    persistFeedFilterFolderState();
+    updateFeedFilterControlsUI();
+    updateSidebarActiveClassesInPlace();
+    applyFeedFilters();
+  }
+
+  function toggleFolderMute(folderId) {
+    if (!folderId || folderId === 'all') return;
+    const display = getFolderDisplay(cachedFolderById.get(folderId) || cachedFolders.find(f => f.id === folderId));
+    const folderName = display ? display.name : folderId;
+    if (mutedFilterFolderIds.has(folderId)) {
+      mutedFilterFolderIds.delete(folderId);
+      showToast(`已取消屏蔽「${folderName}」分組`);
+    } else {
+      mutedFilterFolderIds.add(folderId);
+      selectedFilterFolderIds.delete(folderId);
+      if (activeFilterFolderId === folderId) {
+        activeFilterFolderId = selectedFilterFolderIds.size > 0
+          ? (selectedFilterFolderIds.size === 1 ? Array.from(selectedFilterFolderIds)[0] : 'multi')
+          : 'all';
+      } else if (selectedFilterFolderIds.size === 1) {
+        activeFilterFolderId = Array.from(selectedFilterFolderIds)[0];
+      } else if (selectedFilterFolderIds.size === 0 && activeFilterFolderId === 'multi') {
+        activeFilterFolderId = 'all';
+      }
+      showToast(`🚫 已屏蔽「${folderName}」分組的影片`);
+    }
+    commitFeedFilterFolderChange();
+  }
+
+  function resetSecondaryFeedFilters() {
+    feedDurationFilter = 'all';
+    cachedSettings.feedDurationFilter = 'all';
+    cachedSettings.hideWatched = false;
+    cachedSettings.hideShorts = false;
+    cachedSettings.onlyLive = false;
+    updateLocalSettingsWithEchoSuppression({
+      feedDurationFilter: 'all',
+      hideWatched: false,
+      hideShorts: false,
+      onlyLive: false
+    });
+    updateFeedFilterControlsUI();
+    applyFeedFilters();
+    showToast('已重設進階篩選條件');
   }
 
   function resetAllFeedFilters() {
+    if (feedSearchDebounceTimer) {
+      clearTimeout(feedSearchDebounceTimer);
+      feedSearchDebounceTimer = null;
+    }
+    folderPickerSearchQuery = '';
     selectedFilterFolderIds.clear();
     mutedFilterFolderIds.clear();
     activeFilterFolderId = 'all';
@@ -1194,115 +1458,549 @@
     });
     const searchInputEl = document.getElementById('yt-org-feed-search-input');
     if (searchInputEl) searchInputEl.value = '';
+    const pickerSearchEl = document.getElementById('yt-org-folder-picker-search');
+    if (pickerSearchEl) pickerSearchEl.value = '';
     const durationSelectEl = document.getElementById('yt-org-feed-duration-select');
     if (durationSelectEl) durationSelectEl.value = 'all';
-    updateFeedFilterChipsUI();
-    updateFeedToggleButtonsUI();
+    updateFeedFilterControlsUI();
     updateSidebarActiveClassesInPlace();
     applyFeedFilters();
   }
 
+  function renderFoldersPopoverList() {
+    if (!feedFoldersPopoverEl) return;
+    const listEl = feedFoldersPopoverEl.querySelector('#yt-org-folder-picker-list');
+    if (!listEl) return;
+
+    const selectedSet = new Set(getActiveSelectedFolderIdsList());
+    const q = folderPickerSearchQuery;
+    const matchingFolders = cachedFolders.filter(folder => {
+      if (!q) return true;
+      const display = getFolderDisplay(folder);
+      const nameLower = (display.name || '').toLowerCase();
+      const idLower = String(folder.id || '').toLowerCase();
+      return nameLower.includes(q) || idLower.includes(q);
+    });
+
+    if (matchingFolders.length === 0) {
+      listEl.innerHTML = `<div class="yt-org-picker-empty">${q ? `找不到符合「${escapeHtml(q)}」的資料夾` : '尚未建立任何分組'}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = matchingFolders.map(folder => {
+      const display = getFolderDisplay(folder);
+      const count = folder.channels ? folder.channels.length : 0;
+      const isChecked = selectedSet.has(folder.id);
+      const isMuted = mutedFilterFolderIds.has(folder.id);
+      return `
+        <div class="yt-org-picker-row ${isMuted ? 'is-muted' : ''}" data-folder-id="${escapeHtml(folder.id)}">
+          <label class="yt-org-picker-label">
+            <input type="checkbox" class="yt-org-picker-checkbox" data-folder-id="${escapeHtml(folder.id)}" ${isChecked ? 'checked' : ''} />
+            <span class="yt-org-picker-icon">${escapeHtml(display.icon)}</span>
+            <span class="yt-org-picker-name">${escapeHtml(display.name)}</span>
+            <span class="yt-org-picker-count">(${count})</span>
+          </label>
+          <button type="button" class="yt-org-picker-mute-btn ${isMuted ? 'active' : ''}" data-folder-id="${escapeHtml(folder.id)}" title="${isMuted ? '取消屏蔽此分組' : '屏蔽此分組'}">⊘</button>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderActiveFilterPills() {
+    const pillsRow = document.getElementById('yt-org-active-pills-row');
+    if (!pillsRow) return;
+
+    const anyActive = isAnyFeedFilterActive();
+    if (!anyActive) {
+      pillsRow.style.display = 'none';
+      pillsRow.innerHTML = '';
+      return;
+    }
+
+    const pills = [];
+    const selectedList = getActiveSelectedFolderIdsList();
+    selectedList.forEach(fid => {
+      const folder = cachedFolderById.get(fid) || cachedFolders.find(f => f.id === fid);
+      const display = getFolderDisplay(folder || { id: fid, name: fid, icon: '📁' });
+      pills.push({
+        type: 'folder',
+        folderId: fid,
+        muted: false,
+        label: `${display.icon} ${display.name}`
+      });
+    });
+
+    mutedFilterFolderIds.forEach(fid => {
+      const folder = cachedFolderById.get(fid) || cachedFolders.find(f => f.id === fid);
+      const display = getFolderDisplay(folder || { id: fid, name: fid, icon: '📁' });
+      pills.push({
+        type: 'muted',
+        folderId: fid,
+        muted: true,
+        label: `⊘ ${display.name}`
+      });
+    });
+
+    if (feedSearchQuery.length > 0) {
+      pills.push({
+        type: 'search',
+        muted: false,
+        label: `🔍 ${feedSearchQuery}`
+      });
+    }
+
+    if (feedDurationFilter !== 'all') {
+      const durationLabels = {
+        short: '⚡ < 5 分鐘',
+        medium: '🎬 5-20 分鐘',
+        long: '🍿 > 20 分鐘'
+      };
+      pills.push({
+        type: 'duration',
+        muted: false,
+        label: durationLabels[feedDurationFilter] || feedDurationFilter
+      });
+    }
+
+    if (cachedSettings.hideWatched) {
+      pills.push({ type: 'hideWatched', muted: false, label: '👁️‍🗨️ 隱藏已看' });
+    }
+    if (cachedSettings.hideShorts) {
+      pills.push({ type: 'hideShorts', muted: false, label: '🚫 隱藏 Shorts' });
+    }
+    if (cachedSettings.onlyLive) {
+      pills.push({ type: 'onlyLive', muted: false, label: '🔴 僅看直播' });
+    }
+
+    if (pills.length === 0) {
+      pillsRow.style.display = 'none';
+      pillsRow.innerHTML = '';
+      return;
+    }
+
+    const pillsHtml = pills.map(p => `
+      <span class="yt-org-active-pill ${p.muted ? 'yt-org-active-pill-muted' : ''}" data-pill-type="${escapeHtml(p.type)}" ${p.folderId ? `data-folder-id="${escapeHtml(p.folderId)}"` : ''}>
+        <span class="yt-org-active-pill-text">${escapeHtml(p.label)}</span>
+        <button type="button" class="yt-org-active-pill-remove" aria-label="移除篩選條件">×</button>
+      </span>
+    `).join('');
+
+    pillsRow.innerHTML = `
+      <span class="yt-org-active-pills-label">生效條件：</span>
+      ${pillsHtml}
+      <button type="button" class="yt-org-active-pills-reset">重設全部</button>
+    `;
+    pillsRow.style.display = 'flex';
+  }
+
+  function ensureFeedFilterPopovers() {
+    const body = document.body || document.documentElement;
+    if (!body) return;
+
+    if (!feedFoldersPopoverEl || feedFoldersPopoverEl.isConnected === false || (body.contains && !body.contains(feedFoldersPopoverEl))) {
+      const pop = document.createElement('div');
+      pop.id = 'yt-org-popover-folders';
+      pop.className = 'yt-org-popover';
+      pop.setAttribute('popover', 'auto');
+      pop.innerHTML = `
+        <div class="yt-org-popover-header">
+          <span class="yt-org-popover-title">選擇資料夾</span>
+        </div>
+        <div class="yt-org-popover-search-wrap">
+          <input type="search" id="yt-org-folder-picker-search" class="yt-org-picker-search" placeholder="🔍 搜尋資料夾..." aria-label="搜尋資料夾" />
+        </div>
+        <div id="yt-org-folder-picker-list" class="yt-org-picker-list"></div>
+        <div class="yt-org-popover-footer">
+          <button type="button" id="yt-org-picker-select-all" class="yt-org-picker-footer-btn">全部顯示</button>
+          <button type="button" id="yt-org-picker-clear-mute" class="yt-org-picker-footer-btn">清除屏蔽</button>
+        </div>
+      `;
+      body.appendChild(pop);
+      feedFoldersPopoverEl = pop;
+
+      pop.addEventListener('toggle', (e) => {
+        if (e && e.newState === 'closed') {
+          pop.classList.remove('yt-org-popover-open');
+        }
+      });
+
+      const pickerSearch = pop.querySelector('#yt-org-folder-picker-search');
+      if (pickerSearch) {
+        pickerSearch.value = folderPickerSearchQuery;
+        pickerSearch.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            if (e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+          }
+        });
+        pickerSearch.addEventListener('keyup', (e) => e.stopPropagation());
+        pickerSearch.addEventListener('keypress', (e) => e.stopPropagation());
+        pickerSearch.addEventListener('input', () => {
+          folderPickerSearchQuery = pickerSearch.value.trim().toLowerCase();
+          renderFoldersPopoverList();
+        });
+      }
+
+      const pickerList = pop.querySelector('#yt-org-folder-picker-list');
+      if (pickerList) {
+        pickerList.addEventListener('change', (e) => {
+          const chk = findClosestMatchingAncestor(e.target, '.yt-org-picker-checkbox');
+          if (!chk) return;
+          const folderId = chk.dataset.folderId;
+          if (!folderId) return;
+          if (selectedFilterFolderIds.size === 0 && activeFilterFolderId !== 'all' && activeFilterFolderId !== 'multi') {
+            selectedFilterFolderIds.add(activeFilterFolderId);
+          }
+          if (chk.checked) {
+            selectedFilterFolderIds.add(folderId);
+            mutedFilterFolderIds.delete(folderId);
+          } else {
+            selectedFilterFolderIds.delete(folderId);
+          }
+          if (selectedFilterFolderIds.size === 0) {
+            activeFilterFolderId = 'all';
+          } else if (selectedFilterFolderIds.size === 1) {
+            activeFilterFolderId = Array.from(selectedFilterFolderIds)[0];
+          } else {
+            activeFilterFolderId = 'multi';
+          }
+          commitFeedFilterFolderChange();
+        });
+
+        pickerList.addEventListener('click', (e) => {
+          const muteBtn = findClosestMatchingAncestor(e.target, '.yt-org-picker-mute-btn');
+          if (!muteBtn) return;
+          e.preventDefault();
+          e.stopPropagation();
+          toggleFolderMute(muteBtn.dataset.folderId);
+        });
+      }
+
+      const selectAllBtn = pop.querySelector('#yt-org-picker-select-all');
+      if (selectAllBtn) {
+        selectAllBtn.addEventListener('click', () => {
+          selectedFilterFolderIds.clear();
+          activeFilterFolderId = 'all';
+          commitFeedFilterFolderChange();
+        });
+      }
+
+      const clearMuteBtn = pop.querySelector('#yt-org-picker-clear-mute');
+      if (clearMuteBtn) {
+        clearMuteBtn.addEventListener('click', () => {
+          if (mutedFilterFolderIds.size > 0) {
+            mutedFilterFolderIds.clear();
+            commitFeedFilterFolderChange();
+            showToast('已清除所有分組屏蔽');
+          }
+        });
+      }
+    }
+
+    if (!feedFiltersPopoverEl || feedFiltersPopoverEl.isConnected === false || (body.contains && !body.contains(feedFiltersPopoverEl))) {
+      const pop = document.createElement('div');
+      pop.id = 'yt-org-popover-filters';
+      pop.className = 'yt-org-popover';
+      pop.setAttribute('popover', 'auto');
+      pop.innerHTML = `
+        <div class="yt-org-popover-header">
+          <span class="yt-org-popover-title">篩選條件</span>
+          <button type="button" id="yt-org-popover-reset-secondary" class="yt-org-popover-reset-link">重設條件</button>
+        </div>
+        <div class="yt-org-popover-section">
+          <label class="yt-org-popover-section-label" for="yt-org-feed-duration-select">影片長度</label>
+          <select id="yt-org-feed-duration-select" class="yt-org-feed-duration-select" aria-label="依影片長度篩選">
+            <option value="all">⏱️ 全部片長</option>
+            <option value="short">⚡ &lt; 5 分鐘</option>
+            <option value="medium">🎬 5-20 分鐘</option>
+            <option value="long">🍿 &gt; 20 分鐘</option>
+          </select>
+        </div>
+        <div class="yt-org-popover-section yt-org-popover-toggles">
+          <button type="button" class="yt-org-popover-toggle-row ${cachedSettings.hideWatched ? 'active' : ''}" id="yt-org-btn-hide-watched" title="在動態牆隱藏已看過的影片"></button>
+          <button type="button" class="yt-org-popover-toggle-row ${cachedSettings.hideShorts ? 'active' : ''}" id="yt-org-btn-hide-shorts" title="在動態牆隱藏 Shorts 短片"></button>
+          <button type="button" class="yt-org-popover-toggle-row ${cachedSettings.onlyLive ? 'active' : ''}" id="yt-org-btn-only-live" title="在動態牆僅顯示直播中的頻道與節目"></button>
+        </div>
+      `;
+      body.appendChild(pop);
+      feedFiltersPopoverEl = pop;
+
+      pop.addEventListener('toggle', (e) => {
+        if (e && e.newState === 'closed') {
+          pop.classList.remove('yt-org-popover-open');
+        }
+      });
+
+      const resetSecBtn = pop.querySelector('#yt-org-popover-reset-secondary');
+      if (resetSecBtn) {
+        resetSecBtn.addEventListener('click', resetSecondaryFeedFilters);
+      }
+
+      const durationSelect = pop.querySelector('#yt-org-feed-duration-select');
+      if (durationSelect) {
+        durationSelect.value = feedDurationFilter;
+        durationSelect.addEventListener('change', () => {
+          feedDurationFilter = durationSelect.value;
+          cachedSettings.feedDurationFilter = feedDurationFilter;
+          updateLocalSettingsWithEchoSuppression({ feedDurationFilter });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        });
+      }
+
+      const hideWatchedBtn = pop.querySelector('#yt-org-btn-hide-watched');
+      if (hideWatchedBtn) {
+        hideWatchedBtn.addEventListener('click', async () => {
+          const newVal = !cachedSettings.hideWatched;
+          cachedSettings.hideWatched = newVal;
+          await updateLocalSettingsWithEchoSuppression({ hideWatched: newVal });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+          showToast(newVal ? '已開啟：自動隱藏已觀看影片' : '已關閉：顯示所有影片');
+        });
+      }
+
+      const hideShortsBtn = pop.querySelector('#yt-org-btn-hide-shorts');
+      if (hideShortsBtn) {
+        hideShortsBtn.addEventListener('click', async () => {
+          const newVal = !cachedSettings.hideShorts;
+          cachedSettings.hideShorts = newVal;
+          await updateLocalSettingsWithEchoSuppression({ hideShorts: newVal });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+          showToast(newVal ? '已開啟：自動隱藏 Shorts 短片' : '已關閉：顯示 Shorts 短片');
+        });
+      }
+
+      const onlyLiveBtn = pop.querySelector('#yt-org-btn-only-live');
+      if (onlyLiveBtn) {
+        onlyLiveBtn.addEventListener('click', async () => {
+          const newVal = !cachedSettings.onlyLive;
+          cachedSettings.onlyLive = newVal;
+          await updateLocalSettingsWithEchoSuppression({ onlyLive: newVal });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+          showToast(newVal ? '已開啟：僅顯示直播中節目' : '已關閉：顯示所有影片');
+        });
+      }
+    }
+
+    if (!feedPopoverListenersBound) {
+      feedPopoverListenersBound = true;
+      document.addEventListener('click', (e) => {
+        const foldersTrigger = document.getElementById('yt-org-btn-all-folders');
+        const filtersTrigger = document.getElementById('yt-org-btn-filters');
+        if (
+          (foldersTrigger && foldersTrigger.contains && foldersTrigger.contains(e.target)) ||
+          (filtersTrigger && filtersTrigger.contains && filtersTrigger.contains(e.target)) ||
+          (feedFoldersPopoverEl && feedFoldersPopoverEl.contains && feedFoldersPopoverEl.contains(e.target)) ||
+          (feedFiltersPopoverEl && feedFiltersPopoverEl.contains && feedFiltersPopoverEl.contains(e.target))
+        ) {
+          return;
+        }
+        closeAllFeedPopovers();
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          closeAllFeedPopovers();
+        }
+      });
+
+      const repositionOpenPopovers = () => {
+        if (isFeedPopoverOpen(feedFoldersPopoverEl)) {
+          positionFeedPopover(feedFoldersPopoverEl, document.getElementById('yt-org-btn-all-folders'));
+        }
+        if (isFeedPopoverOpen(feedFiltersPopoverEl)) {
+          positionFeedPopover(feedFiltersPopoverEl, document.getElementById('yt-org-btn-filters'));
+        }
+      };
+      window.addEventListener('resize', repositionOpenPopovers, { passive: true });
+      window.addEventListener('scroll', repositionOpenPopovers, { passive: true });
+    }
+  }
+
+  function syncFeedChipsDOM() {
+    const container = document.getElementById('yt-org-feed-filter-container');
+    if (!container) return;
+    const isAllActive = selectedFilterFolderIds.size === 0 && activeFilterFolderId === 'all';
+    container.querySelectorAll('.yt-org-chip').forEach(btn => {
+      const fid = btn.dataset.folderId;
+      if (fid === 'all') {
+        btn.classList.toggle('active', isAllActive);
+      } else {
+        const isAct = selectedFilterFolderIds.has(fid) || (selectedFilterFolderIds.size === 0 && activeFilterFolderId === fid);
+        const isMut = mutedFilterFolderIds.has(fid);
+        btn.classList.toggle('active', isAct && !isMut);
+        btn.classList.toggle('muted', isMut);
+      }
+    });
+  }
+
+  function updateFeedFilterControlsUI() {
+    syncFeedChipsDOM();
+    syncFeedToggleButtonsDOM();
+
+    const bar = document.getElementById('yt-org-feed-filter-bar');
+    if (bar) {
+      const allFoldersBtn = bar.querySelector('#yt-org-btn-all-folders');
+      if (allFoldersBtn) {
+        const selectedList = getActiveSelectedFolderIdsList();
+        let labelText = `📁 全部資料夾 (${cachedFolders.length})`;
+        if (selectedList.length === 1) {
+          const folder = cachedFolderById.get(selectedList[0]) || cachedFolders.find(f => f.id === selectedList[0]);
+          if (folder) {
+            const display = getFolderDisplay(folder);
+            labelText = `${display.icon} ${display.name}`;
+          }
+        } else if (selectedList.length > 1) {
+          labelText = `📁 已選 ${selectedList.length} 個分組`;
+        }
+        const mutedCount = mutedFilterFolderIds.size;
+        const mutedBadgeHtml = mutedCount > 0 ? ` <span class="yt-org-muted-count-badge">⊘${mutedCount}</span>` : '';
+        allFoldersBtn.innerHTML = `<span class="yt-org-ctrl-label">${escapeHtml(labelText)}</span>${mutedBadgeHtml} <span class="yt-org-ctrl-caret">▾</span>`;
+        allFoldersBtn.classList.toggle('active', selectedList.length > 0 || mutedCount > 0);
+      }
+
+      const filtersBtn = bar.querySelector('#yt-org-btn-filters');
+      if (filtersBtn) {
+        const secCount = getSecondaryFilterCount();
+        const badgeHtml = secCount > 0 ? ` <span class="yt-org-filter-count-badge">${secCount}</span>` : '';
+        filtersBtn.innerHTML = `<span class="yt-org-ctrl-label">篩選條件</span>${badgeHtml} <span class="yt-org-ctrl-caret">▾</span>`;
+        filtersBtn.classList.toggle('active', secCount > 0);
+      }
+
+      const expandBtn = bar.querySelector('#yt-org-btn-expand-chips');
+      if (expandBtn) {
+        expandBtn.textContent = feedFilterExpanded ? '收合單列 ▴' : '展開全列 ▾';
+        expandBtn.classList.toggle('active', feedFilterExpanded);
+      }
+
+      const railWrap = bar.querySelector('.yt-org-chips-rail-wrap');
+      if (railWrap) {
+        railWrap.classList.toggle('yt-org-expanded', feedFilterExpanded);
+      }
+
+      const resetBtn = bar.querySelector('#yt-org-btn-reset-filters');
+      if (resetBtn) {
+        resetBtn.style.display = isAnyFeedFilterActive() ? '' : 'none';
+      }
+
+      const searchInput = bar.querySelector('#yt-org-feed-search-input');
+      if (searchInput && document.activeElement !== searchInput) {
+        if (searchInput.value.trim().toLowerCase() !== feedSearchQuery) {
+          searchInput.value = feedSearchQuery;
+        }
+      }
+    }
+
+    renderActiveFilterPills();
+    renderFoldersPopoverList();
+    updateChipsRailScrollState();
+  }
+
   function renderFeedFilterBar(container) {
+    const foldersSig = cachedFolders
+      .map(f => `${f.id}\u001f${f.icon || ''}\u001f${f.name || ''}\u001f${f.channels ? f.channels.length : 0}`)
+      .join('\u001e');
+    const existingBar = container.querySelector('#yt-org-feed-filter-bar');
+    if (existingBar && existingBar.dataset.foldersSig === foldersSig) {
+      ensureFeedFilterPopovers();
+      updateFeedFilterControlsUI();
+      return;
+    }
+
     const prevSearchEl = document.getElementById('yt-org-feed-search-input');
     const wasSearchFocused = Boolean(prevSearchEl && document.activeElement === prevSearchEl);
     const prevSelectionStart = wasSearchFocused ? prevSearchEl.selectionStart : null;
     const prevSelectionEnd = wasSearchFocused ? prevSearchEl.selectionEnd : null;
 
-    const isAllActive = selectedFilterFolderIds.size === 0 && activeFilterFolderId === 'all';
-    let chipsHtml = `
-      <div class="yt-org-feed-filter-wrapper" id="yt-org-feed-filter-bar">
-        <div class="yt-org-chips-scroll">
-          <button class="yt-org-chip ${isAllActive ? 'active' : ''}" data-folder-id="all" title="點擊檢視全部動態">
-            <span>全部動態</span>
-          </button>
-    `;
+    if (feedChipsResizeObserver) {
+      try { feedChipsResizeObserver.disconnect(); } catch (e) {}
+      feedChipsResizeObserver = null;
+    }
 
+    const isAllActive = selectedFilterFolderIds.size === 0 && activeFilterFolderId === 'all';
+    let folderChipsHtml = '';
     cachedFolders.forEach(folder => {
       const count = folder.channels ? folder.channels.length : 0;
       const isActive = selectedFilterFolderIds.has(folder.id) || (selectedFilterFolderIds.size === 0 && activeFilterFolderId === folder.id);
       const isMuted = mutedFilterFolderIds.has(folder.id);
       const display = getFolderDisplay(folder);
-      chipsHtml += `
-        <button class="yt-org-chip ${isActive ? 'active' : ''} ${isMuted ? 'muted' : ''}" data-folder-id="${escapeHtml(folder.id)}" title="點擊過濾；Shift/Ctrl+點擊多選聯集；Alt/右鍵點擊切換屏蔽模式">
-          <span>${escapeHtml(display.icon)}</span>
-          <span>${escapeHtml(display.name)}</span>
+      folderChipsHtml += `
+        <button type="button" class="yt-org-chip ${isActive && !isMuted ? 'active' : ''} ${isMuted ? 'muted' : ''}" data-folder-id="${escapeHtml(folder.id)}" title="點擊過濾；Shift/Ctrl+點擊多選聯集；Alt/右鍵點擊切換屏蔽模式">
+          <span class="yt-org-chip-icon">${escapeHtml(display.icon)}</span>
+          <span class="yt-org-chip-label">${escapeHtml(display.name)}</span>
           <span class="yt-org-chip-badge">(${count})</span>
         </button>
       `;
     });
 
-    chipsHtml += `
+    container.innerHTML = `
+      <div class="yt-org-feed-filter-wrapper" id="yt-org-feed-filter-bar">
+        <div class="yt-org-control-row">
+          <div class="yt-org-control-left">
+            <button type="button" id="yt-org-btn-all-folders" class="yt-org-ctrl-btn" title="開啟資料夾選擇器"></button>
+            <input type="search" id="yt-org-feed-search-input" class="yt-org-feed-search-input" placeholder="🔍 篩選動態標題/頻道..." aria-label="篩選動態標題或頻道" />
+          </div>
+          <div class="yt-org-control-right">
+            <button type="button" id="yt-org-btn-filters" class="yt-org-ctrl-btn" title="開啟進階篩選條件"></button>
+            <button type="button" id="yt-org-btn-expand-chips" class="yt-org-ctrl-btn" title="展開或收合分組列"></button>
+            <button type="button" id="yt-org-btn-reset-filters" class="yt-org-ctrl-btn yt-org-reset-btn" style="display: none;">重設</button>
+          </div>
         </div>
-        <div class="yt-org-filter-actions">
-          <button class="yt-org-toggle-watched-btn ${cachedSettings.hideWatched ? 'active' : ''}" id="yt-org-btn-hide-watched" title="在動態牆隱藏已看過的影片">
-            <span>${cachedSettings.hideWatched ? '👁️‍🗨️ 已隱藏已看' : '👁️ 隱藏已看'}</span>
-          </button>
-          <button class="yt-org-toggle-watched-btn ${cachedSettings.hideShorts ? 'active' : ''}" id="yt-org-btn-hide-shorts" title="在動態牆隱藏 Shorts 短片">
-            <span>${cachedSettings.hideShorts ? '🚫 已隱藏 Shorts' : '🚫 隱藏 Shorts'}</span>
-          </button>
-          <button class="yt-org-toggle-watched-btn ${cachedSettings.onlyLive ? 'active' : ''}" id="yt-org-btn-only-live" title="在動態牆僅顯示直播中的頻道與節目">
-            <span>${cachedSettings.onlyLive ? '🔴 僅顯示直播' : '📡 僅看直播'}</span>
-          </button>
+        <div class="yt-org-chips-row">
+          <div class="yt-org-chips-rail-wrap ${feedFilterExpanded ? 'yt-org-expanded' : ''}" data-scroll-start="0" data-scroll-end="0">
+            <button type="button" id="yt-org-rail-arrow-left" class="yt-org-rail-arrow yt-org-rail-arrow-left" aria-label="向左捲動分組">‹</button>
+            <div class="yt-org-chips-scroll">
+              <button type="button" class="yt-org-chip ${isAllActive ? 'active' : ''}" data-folder-id="all" title="點擊檢視全部動態">
+                <span class="yt-org-chip-label">全部動態</span>
+              </button>
+              ${folderChipsHtml}
+            </div>
+            <button type="button" id="yt-org-rail-arrow-right" class="yt-org-rail-arrow yt-org-rail-arrow-right" aria-label="向右捲動分組">›</button>
+          </div>
         </div>
+        <div id="yt-org-active-pills-row" class="yt-org-active-pills-row" style="display: none;"></div>
       </div>
     `;
 
-    container.innerHTML = chipsHtml;
+    const barEl = container.querySelector('#yt-org-feed-filter-bar');
+    if (barEl) {
+      barEl.dataset.foldersSig = foldersSig;
+    }
 
-    // [F1] Construct in-feed search input & video duration filter via safe DOM APIs
-    const filterActionsEl = container.querySelector('.yt-org-filter-actions');
-    if (filterActionsEl) {
-      const searchInput = document.createElement('input');
-      searchInput.type = 'search';
-      searchInput.id = 'yt-org-feed-search-input';
-      searchInput.className = 'yt-org-feed-search-input';
-      searchInput.placeholder = '🔍 篩選動態標題/頻道...';
-      searchInput.setAttribute('aria-label', '篩選動態標題或頻道');
+    ensureFeedFilterPopovers();
+
+    const searchInput = container.querySelector('#yt-org-feed-search-input');
+    if (searchInput) {
       searchInput.value = feedSearchQuery;
-
-      const stopKeyPropagation = (e) => {
+      searchInput.addEventListener('keydown', (e) => {
         e.stopPropagation();
-      };
-      searchInput.addEventListener('keydown', stopKeyPropagation);
-      searchInput.addEventListener('keyup', stopKeyPropagation);
-      searchInput.addEventListener('keypress', stopKeyPropagation);
-
+        if (e.key === 'Enter') {
+          if (e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          if (feedSearchDebounceTimer) {
+            clearTimeout(feedSearchDebounceTimer);
+            feedSearchDebounceTimer = null;
+          }
+          feedSearchQuery = searchInput.value.trim().toLowerCase();
+          applyFeedFilters();
+          updateFeedFilterControlsUI();
+        }
+      });
+      searchInput.addEventListener('keyup', (e) => e.stopPropagation());
+      searchInput.addEventListener('keypress', (e) => e.stopPropagation());
       searchInput.addEventListener('input', () => {
         if (feedSearchDebounceTimer) clearTimeout(feedSearchDebounceTimer);
         feedSearchDebounceTimer = setTimeout(() => {
           feedSearchDebounceTimer = null;
           feedSearchQuery = searchInput.value.trim().toLowerCase();
           applyFeedFilters();
+          updateFeedFilterControlsUI();
         }, 120);
       });
-
-      const durationSelect = document.createElement('select');
-      durationSelect.id = 'yt-org-feed-duration-select';
-      durationSelect.className = 'yt-org-feed-duration-select';
-      durationSelect.setAttribute('aria-label', '依影片長度篩選');
-
-      const durationOptions = [
-        { value: 'all', label: '⏱️ 全部片長' },
-        { value: 'short', label: '⚡ < 5 分鐘' },
-        { value: 'medium', label: '🎬 5-20 分鐘' },
-        { value: 'long', label: '🍿 > 20 分鐘' }
-      ];
-      durationOptions.forEach(optData => {
-        const opt = document.createElement('option');
-        opt.value = optData.value;
-        opt.textContent = optData.label;
-        durationSelect.appendChild(opt);
-      });
-      durationSelect.value = feedDurationFilter;
-      durationSelect.addEventListener('change', () => {
-        feedDurationFilter = durationSelect.value;
-        cachedSettings.feedDurationFilter = feedDurationFilter;
-        updateLocalSettingsWithEchoSuppression({ feedDurationFilter });
-        applyFeedFilters();
-      });
-
-      filterActionsEl.insertBefore(durationSelect, filterActionsEl.firstChild);
-      filterActionsEl.insertBefore(searchInput, durationSelect);
 
       if (wasSearchFocused) {
         searchInput.focus();
@@ -1314,27 +2012,178 @@
       }
     }
 
-    function toggleFolderMute(folderId) {
-      if (!folderId || folderId === 'all') return;
-      const display = getFolderDisplay(cachedFolders.find(f => f.id === folderId));
-      const folderName = display ? display.name : folderId;
-      if (mutedFilterFolderIds.has(folderId)) {
-        mutedFilterFolderIds.delete(folderId);
-        showToast(`已取消屏蔽「${folderName}」分組`);
-      } else {
-        mutedFilterFolderIds.add(folderId);
-        selectedFilterFolderIds.delete(folderId);
-        if (activeFilterFolderId === folderId) {
-          activeFilterFolderId = selectedFilterFolderIds.size > 0
-            ? (selectedFilterFolderIds.size === 1 ? Array.from(selectedFilterFolderIds)[0] : 'multi')
-            : 'all';
+    const allFoldersBtn = container.querySelector('#yt-org-btn-all-folders');
+    if (allFoldersBtn) {
+      allFoldersBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ensureFeedFilterPopovers();
+        renderFoldersPopoverList();
+        toggleFeedPopover(feedFoldersPopoverEl, allFoldersBtn);
+      });
+    }
+
+    const filtersBtn = container.querySelector('#yt-org-btn-filters');
+    if (filtersBtn) {
+      filtersBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ensureFeedFilterPopovers();
+        syncFeedToggleButtonsDOM();
+        toggleFeedPopover(feedFiltersPopoverEl, filtersBtn);
+      });
+    }
+
+    const expandBtn = container.querySelector('#yt-org-btn-expand-chips');
+    if (expandBtn) {
+      expandBtn.addEventListener('click', () => {
+        feedFilterExpanded = !feedFilterExpanded;
+        cachedSettings.feedFilterExpanded = feedFilterExpanded;
+        updateLocalSettingsWithEchoSuppression({ feedFilterExpanded });
+        const railWrap = container.querySelector('.yt-org-chips-rail-wrap');
+        if (railWrap) {
+          railWrap.classList.toggle('yt-org-expanded', feedFilterExpanded);
         }
-        showToast(`🚫 已屏蔽「${folderName}」分組的影片`);
+        expandBtn.textContent = feedFilterExpanded ? '收合單列 ▴' : '展開全列 ▾';
+        expandBtn.classList.toggle('active', feedFilterExpanded);
+        updateChipsRailScrollState();
+      });
+    }
+
+    const resetBtn = container.querySelector('#yt-org-btn-reset-filters');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', resetAllFeedFilters);
+    }
+
+    const rail = container.querySelector('.yt-org-chips-scroll');
+    const railArrowLeft = container.querySelector('#yt-org-rail-arrow-left');
+    const railArrowRight = container.querySelector('#yt-org-rail-arrow-right');
+
+    if (rail) {
+      rail.addEventListener('wheel', (e) => {
+        if (e.ctrlKey || feedFilterExpanded) return;
+        const scrollWidth = rail.scrollWidth || 0;
+        const clientWidth = rail.clientWidth || 0;
+        if (scrollWidth <= clientWidth + 1) return;
+        if (Math.abs(e.deltaX || 0) > Math.abs(e.deltaY || 0)) return;
+
+        let delta = e.deltaY || 0;
+        if (e.deltaMode === 1) delta *= 24;
+        else if (e.deltaMode === 2) delta *= (clientWidth || 300);
+        if (delta === 0) return;
+
+        const scrollLeft = rail.scrollLeft || 0;
+        if ((delta < 0 && scrollLeft <= 1) || (delta > 0 && scrollLeft + clientWidth >= scrollWidth - 1)) {
+          return;
+        }
+        e.preventDefault();
+        const maxScroll = Math.max(0, scrollWidth - clientWidth);
+        rail.scrollLeft = Math.max(0, Math.min(maxScroll, scrollLeft + delta));
+        updateChipsRailScrollState();
+      }, { passive: false });
+
+      rail.addEventListener('scroll', () => {
+        updateChipsRailScrollState();
+      }, { passive: true });
+
+      if (typeof ResizeObserver === 'function') {
+        feedChipsResizeObserver = new ResizeObserver(() => {
+          updateChipsRailScrollState();
+        });
+        feedChipsResizeObserver.observe(rail);
       }
-      persistFeedFilterFolderState();
-      updateFeedFilterChipsUI();
-      updateSidebarActiveClassesInPlace();
-      applyFeedFilters();
+    }
+
+    if (railArrowLeft) {
+      railArrowLeft.addEventListener('click', () => {
+        if (!rail) return;
+        const step = Math.max(240, Math.round((rail.clientWidth || 0) * 0.65));
+        if (typeof rail.scrollBy === 'function') {
+          rail.scrollBy({ left: -step, behavior: 'smooth' });
+        } else {
+          rail.scrollLeft = Math.max(0, (rail.scrollLeft || 0) - step);
+        }
+        updateChipsRailScrollState();
+      });
+    }
+
+    if (railArrowRight) {
+      railArrowRight.addEventListener('click', () => {
+        if (!rail) return;
+        const step = Math.max(240, Math.round((rail.clientWidth || 0) * 0.65));
+        if (typeof rail.scrollBy === 'function') {
+          rail.scrollBy({ left: step, behavior: 'smooth' });
+        } else {
+          const maxScroll = Math.max(0, (rail.scrollWidth || 0) - (rail.clientWidth || 0));
+          rail.scrollLeft = Math.min(maxScroll, (rail.scrollLeft || 0) + step);
+        }
+        updateChipsRailScrollState();
+      });
+    }
+
+    const pillsRow = container.querySelector('#yt-org-active-pills-row');
+    if (pillsRow) {
+      pillsRow.addEventListener('click', (e) => {
+        const resetAllEl = findClosestMatchingAncestor(e.target, '.yt-org-active-pills-reset');
+        if (resetAllEl) {
+          resetAllFeedFilters();
+          return;
+        }
+        const removeBtn = findClosestMatchingAncestor(e.target, '.yt-org-active-pill-remove');
+        if (!removeBtn) return;
+        const pill = findClosestMatchingAncestor(removeBtn, '.yt-org-active-pill');
+        if (!pill) return;
+        const pillType = pill.dataset.pillType;
+        const folderId = pill.dataset.folderId;
+
+        if (pillType === 'folder' && folderId) {
+          if (selectedFilterFolderIds.size > 0) {
+            selectedFilterFolderIds.delete(folderId);
+          } else if (activeFilterFolderId === folderId) {
+            activeFilterFolderId = 'all';
+          }
+          if (selectedFilterFolderIds.size === 0) {
+            activeFilterFolderId = 'all';
+          } else if (selectedFilterFolderIds.size === 1) {
+            activeFilterFolderId = Array.from(selectedFilterFolderIds)[0];
+          } else {
+            activeFilterFolderId = 'multi';
+          }
+          commitFeedFilterFolderChange();
+        } else if (pillType === 'muted' && folderId) {
+          mutedFilterFolderIds.delete(folderId);
+          commitFeedFilterFolderChange();
+        } else if (pillType === 'search') {
+          if (feedSearchDebounceTimer) {
+            clearTimeout(feedSearchDebounceTimer);
+            feedSearchDebounceTimer = null;
+          }
+          feedSearchQuery = '';
+          const si = document.getElementById('yt-org-feed-search-input');
+          if (si) si.value = '';
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        } else if (pillType === 'duration') {
+          feedDurationFilter = 'all';
+          cachedSettings.feedDurationFilter = 'all';
+          updateLocalSettingsWithEchoSuppression({ feedDurationFilter: 'all' });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        } else if (pillType === 'hideWatched') {
+          cachedSettings.hideWatched = false;
+          updateLocalSettingsWithEchoSuppression({ hideWatched: false });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        } else if (pillType === 'hideShorts') {
+          cachedSettings.hideShorts = false;
+          updateLocalSettingsWithEchoSuppression({ hideShorts: false });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        } else if (pillType === 'onlyLive') {
+          cachedSettings.onlyLive = false;
+          updateLocalSettingsWithEchoSuppression({ onlyLive: false });
+          updateFeedFilterControlsUI();
+          applyFeedFilters();
+        }
+      });
     }
 
     container.querySelectorAll('.yt-org-chip').forEach(btn => {
@@ -1373,10 +2222,7 @@
           activeFilterFolderId = folderId;
           mutedFilterFolderIds.delete(folderId);
         }
-        persistFeedFilterFolderState();
-        updateFeedFilterChipsUI();
-        updateSidebarActiveClassesInPlace();
-        applyFeedFilters();
+        commitFeedFilterFolderChange();
       });
 
       // Phase 4.2 Focus Mute Mode (Right-click contextmenu)
@@ -1388,58 +2234,11 @@
       });
     });
 
-    const hideWatchedBtn = container.querySelector('#yt-org-btn-hide-watched');
-    if (hideWatchedBtn) {
-      hideWatchedBtn.addEventListener('click', async () => {
-        const newVal = !cachedSettings.hideWatched;
-        cachedSettings.hideWatched = newVal;
-        await updateLocalSettingsWithEchoSuppression({ hideWatched: newVal });
-        updateFeedToggleButtonsUI();
-        applyFeedFilters();
-        showToast(newVal ? '已開啟：自動隱藏已觀看影片' : '已關閉：顯示所有影片');
-      });
-    }
-
-    const hideShortsBtn = container.querySelector('#yt-org-btn-hide-shorts');
-    if (hideShortsBtn) {
-      hideShortsBtn.addEventListener('click', async () => {
-        const newVal = !cachedSettings.hideShorts;
-        cachedSettings.hideShorts = newVal;
-        await updateLocalSettingsWithEchoSuppression({ hideShorts: newVal });
-        updateFeedToggleButtonsUI();
-        applyFeedFilters();
-        showToast(newVal ? '已開啟：自動隱藏 Shorts 短片' : '已關閉：顯示 Shorts 短片');
-      });
-    }
-
-    const onlyLiveBtn = container.querySelector('#yt-org-btn-only-live');
-    if (onlyLiveBtn) {
-      onlyLiveBtn.addEventListener('click', async () => {
-        const newVal = !cachedSettings.onlyLive;
-        cachedSettings.onlyLive = newVal;
-        await updateLocalSettingsWithEchoSuppression({ onlyLive: newVal });
-        updateFeedToggleButtonsUI();
-        applyFeedFilters();
-        showToast(newVal ? '已開啟：僅顯示直播中節目' : '已關閉：顯示所有影片');
-      });
-    }
+    updateFeedFilterControlsUI();
   }
 
   function updateFeedFilterChipsUI() {
-    const container = document.getElementById('yt-org-feed-filter-container');
-    if (!container) return;
-    const isAllActive = selectedFilterFolderIds.size === 0 && activeFilterFolderId === 'all';
-    container.querySelectorAll('.yt-org-chip').forEach(btn => {
-      const fid = btn.dataset.folderId;
-      if (fid === 'all') {
-        btn.classList.toggle('active', isAllActive);
-      } else {
-        const isAct = selectedFilterFolderIds.has(fid) || (selectedFilterFolderIds.size === 0 && activeFilterFolderId === fid);
-        const isMut = mutedFilterFolderIds.has(fid);
-        btn.classList.toggle('active', isAct && !isMut);
-        btn.classList.toggle('muted', isMut);
-      }
-    });
+    updateFeedFilterControlsUI();
   }
 
   let feedMutationDebounceTimer = null;
@@ -1570,7 +2369,17 @@
           );
           if (isOwnUiMutation) continue;
 
-          const hostCard = findClosestMatchingAncestor(m.target, videoCardSelector);
+          // Fast O(depth) tagName climb avoids CSS selector parsing on every hover/preview mutation
+          let hostCard = null;
+          let curEl = m.target && m.target.nodeType === 1 ? m.target : (m.target ? m.target.parentElement : null);
+          while (curEl && curEl !== observedFeedContentsEl) {
+            const tag = curEl.tagName;
+            if (tag === 'YTD-RICH-ITEM-RENDERER' || tag === 'YTD-GRID-VIDEO-RENDERER') {
+              hostCard = curEl;
+              break;
+            }
+            curEl = curEl.parentElement;
+          }
           if (hostCard) {
             const st = cardEvalCache.get(hostCard);
             if (st) {
@@ -1673,12 +2482,10 @@
       return state.durationSec;
     }
 
-    const badges = card.querySelectorAll(
-      'ytd-thumbnail-overlay-time-status-renderer #text, badge-shape .yt-badge-shape__text, .ytd-thumbnail-overlay-time-status-renderer, yt-thumbnail-overlay-badge-view-model .yt-badge-shape__text'
-    );
+    const badges = card.querySelectorAll(DURATION_BADGE_SELECTOR);
     for (const badge of badges) {
       const raw = (badge.textContent || '').trim();
-      if (/^\s*(\d+:)?\d{1,2}:\d{2}\s*$/.test(raw)) {
+      if (DURATION_TIME_RE.test(raw)) {
         const parts = raw.split(':').map(p => parseInt(p.trim(), 10));
         if (parts.some(Number.isNaN)) continue;
         const sec = parts.length === 3
@@ -1731,29 +2538,29 @@
     const names = [];
     const rawParts = [];
     const allAnchors = prequeriedAnchors || card.querySelectorAll('a');
-    const useCustomMatcher = Boolean(authorSelector && authorSelector !== YT_DOM_SELECTORS.authorLinks.join(', '));
+    const useCustomMatcher = Boolean(authorSelector && authorSelector !== JOINED_SELECTORS.authorLinks);
 
     for (let i = 0; i < allAnchors.length; i++) {
       const link = allAnchors[i];
-      const rawHref = (link.getAttribute('href') || '').replace(/\u001f/g, '');
+      const rawHref = (link.getAttribute('href') || '').replace(CONTROL_US_RE, '');
       const isAuthor = useCustomMatcher
         ? (typeof link.matches !== 'function' || link.matches(authorSelector))
         : isDefaultAuthorAnchor(link, card, rawHref);
       if (!isAuthor) continue;
 
-      const rawText = (link.textContent || '').replace(/\u001f/g, ' ').trim();
+      const rawText = (link.textContent || '').replace(CONTROL_US_RE, ' ').trim();
       if (rawText) rawParts.push(rawText);
       if (rawHref) rawParts.push(rawHref);
 
       const lowerHref = rawHref.toLowerCase();
       const text = rawText.toLowerCase();
 
-      const handleMatch = lowerHref.match(/\/@([^\/\?]+)/);
+      const handleMatch = lowerHref.match(CHANNEL_HANDLE_PATH_RE);
       if (handleMatch && handleMatch[1]) {
         handles.push(handleMatch[1]);
       }
 
-      const idMatch = lowerHref.match(/\/channel\/([^\/\?]+)/);
+      const idMatch = lowerHref.match(CHANNEL_ID_PATH_RE);
       if (idMatch && idMatch[1]) {
         ids.push(idMatch[1]);
       }
@@ -1809,8 +2616,12 @@
   }
 
   function ensureCachedFeedFilterSets() {
-    const selKey = Array.from(selectedFilterFolderIds).sort().join(',');
-    const muteKey = Array.from(mutedFilterFolderIds).sort().join(',');
+    const selKey = selectedFilterFolderIds.size === 0
+      ? ''
+      : (selectedFilterFolderIds.size === 1 ? selectedFilterFolderIds.values().next().value : Array.from(selectedFilterFolderIds).sort().join(','));
+    const muteKey = mutedFilterFolderIds.size === 0
+      ? ''
+      : (mutedFilterFolderIds.size === 1 ? mutedFilterFolderIds.values().next().value : Array.from(mutedFilterFolderIds).sort().join(','));
     const filterSetKey = `${dataRevision}|${activeFilterFolderId}|${selKey}|${muteKey}`;
 
     if (cachedFeedFilterSets.key === filterSetKey) {
@@ -2146,7 +2957,7 @@
 
     const fullFilterStateKey = `${filterSets.key}|${hideWatched ? 1 : 0}|${hideShorts ? 1 : 0}|${onlyLive ? 1 : 0}|${feedDurationFilter}|${feedSearchQuery}`;
     const shouldHideShelves = isFiltering || hideShorts;
-    const authorSelector = YT_DOM_SELECTORS.authorLinks.join(', ');
+    const authorSelector = JOINED_SELECTORS.authorLinks;
 
     const evalCtx = {
       isFiltering,
@@ -3726,6 +4537,7 @@
       if (globalFloatingDropdown && globalFloatingDropdown.classList.contains('show')) {
         globalFloatingDropdown.classList.remove('show');
       }
+      closeAllFeedPopovers();
       await loadData();
       injectSidebarSection();
       checkAndInjectFeedFilter();
@@ -3733,6 +4545,7 @@
       checkAndInjectChannelsSyncBanner();
       monitorChannelSubscribeButtonState();
       setupKeyboardShortcuts();
+      scheduleDomEnsure(true);
     } finally {
       isPageUpdating = false;
       if (pendingPageUpdate) {
@@ -3752,6 +4565,10 @@
     }, 80);
   }
 
+  if (!feedNavigateStartBound) {
+    feedNavigateStartBound = true;
+    window.addEventListener('yt-navigate-start', closeAllFeedPopovers);
+  }
   window.addEventListener('yt-navigate-finish', schedulePageUpdate);
   window.addEventListener('yt-page-data-updated', schedulePageUpdate);
   window.addEventListener('popstate', schedulePageUpdate);
@@ -3929,6 +4746,7 @@
       let sessionIndex = '0';
       let hasSessionIndex = false;
       let delegatedSessionId = '';
+      let loggedIn = null;
       const scripts = document.querySelectorAll('script');
       for (const s of scripts) {
         const txt = s.textContent || '';
@@ -3956,14 +4774,27 @@
           const pageIdMatch = txt.match(/"DELEGATED_SESSION_ID"\s*:\s*"([^"]+)"/);
           if (pageIdMatch) delegatedSessionId = pageIdMatch[1];
         }
+        if (loggedIn === null && txt.includes('LOGGED_IN')) {
+          const loggedMatch = txt.match(/"LOGGED_IN"\s*:\s*(true|false)/i);
+          if (loggedMatch && loggedMatch[1]) {
+            loggedIn = loggedMatch[1].toLowerCase() === 'true';
+          }
+        }
       }
-      sendResponse({ apiKey, clientVersion, visitorData, sessionIndex, delegatedSessionId });
+      sendResponse({ apiKey, clientVersion, visitorData, sessionIndex, delegatedSessionId, loggedIn });
       return false;
     }
+    const CANONICAL_CHANNEL_ID_RE = /^UC[a-zA-Z0-9_-]{22}$/;
+    const ALLOWED_SUB_PARAMS = new Set(['EgIIAhgA', 'CgIIAhgA']);
     if (msg.action === 'EXEC_SUBSCRIBE') {
+      if (typeof msg.channelId !== 'string' || !CANONICAL_CHANNEL_ID_RE.test(msg.channelId)) {
+        sendResponse({ success: false, error: 'INVALID_CHANNEL_ID', channelId: msg.channelId });
+        return false;
+      }
+      const safeParams = ALLOWED_SUB_PARAMS.has(msg.params) ? msg.params : 'EgIIAhgA';
       (async () => {
         try {
-          const res = await YTSubscriptionService.executeSubscribeDirect(msg.channelId, msg.params);
+          const res = await YTSubscriptionService.executeSubscribeDirect(msg.channelId, safeParams);
           sendResponse(res);
         } catch (err) {
           sendResponse({ success: false, error: err.message, channelId: msg.channelId });
@@ -3972,9 +4803,14 @@
       return true;
     }
     if (msg.action === 'EXEC_UNSUBSCRIBE') {
+      if (typeof msg.channelId !== 'string' || !CANONICAL_CHANNEL_ID_RE.test(msg.channelId)) {
+        sendResponse({ success: false, error: 'INVALID_CHANNEL_ID', channelId: msg.channelId });
+        return false;
+      }
+      const safeParams = ALLOWED_SUB_PARAMS.has(msg.params) ? msg.params : 'CgIIAhgA';
       (async () => {
         try {
-          const res = await YTSubscriptionService.executeUnsubscribeDirect(msg.channelId, msg.params, {
+          const res = await YTSubscriptionService.executeUnsubscribeDirect(msg.channelId, safeParams, {
             skipStorageSync: Boolean(msg.skipStorageSync)
           });
           sendResponse(res);
@@ -4046,15 +4882,53 @@
     }
   }
 
-  // Active Polling Fallback (every 800ms)
-  setInterval(() => {
-    if (document.hidden) return;
-    runPeriodicDomCheck();
-  }, 800);
+  // Bounded exponential backoff DOM ensure (replaces unconditional 800ms setInterval)
+  let domEnsureTimer = null;
+  let domEnsureAttempts = 0;
+  const MAX_DOM_ENSURE_ATTEMPTS = 8;
+
+  function isCurrentRouteInjected() {
+    const sidebarOk = cachedSettings?.showInSidebar === false || Boolean(document.getElementById('yt-org-sidebar-section'));
+    const harvestOk = hasHarvestedSidebarThisSession || sidebarHarvestAttempts >= 3;
+    const pathname = window.location.pathname;
+    if (pathname.startsWith('/feed/subscriptions')) {
+      const feedOk = cachedSettings?.showFeedFilter === false || Boolean(document.getElementById('yt-org-feed-filter-container'));
+      return sidebarOk && harvestOk && feedOk;
+    }
+    if (pathname.startsWith('/@') || pathname.startsWith('/channel/') || pathname.startsWith('/watch')) {
+      return sidebarOk && harvestOk && Boolean(document.getElementById('yt-org-tagger-toggle-btn'));
+    }
+    if (pathname.startsWith('/feed/channels')) {
+      return sidebarOk && harvestOk && Boolean(document.getElementById('yt-org-sync-banner'));
+    }
+    return sidebarOk && harvestOk;
+  }
+
+  function scheduleDomEnsure(reset = false) {
+    if (reset) domEnsureAttempts = 0;
+    if (domEnsureTimer) {
+      clearTimeout(domEnsureTimer);
+      domEnsureTimer = null;
+    }
+    if (document.hidden || isCurrentRouteInjected() || domEnsureAttempts >= MAX_DOM_ENSURE_ATTEMPTS) {
+      return;
+    }
+    const delay = Math.min(Math.round(350 * Math.pow(1.6, domEnsureAttempts)), 4000);
+    domEnsureAttempts++;
+    domEnsureTimer = setTimeout(() => {
+      domEnsureTimer = null;
+      if (document.hidden) return;
+      runPeriodicDomCheck();
+      scheduleDomEnsure(false);
+    }, delay);
+  }
+
+  scheduleDomEnsure(true);
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       runPeriodicDomCheck();
+      scheduleDomEnsure(true);
     }
   });
 

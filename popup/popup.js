@@ -152,18 +152,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!url) return '#';
     const trimmed = String(url).trim();
     if (!trimmed || trimmed === '#') return '#';
-    if (/^\/\//.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
+    if (/^[/\\]{2}/.test(trimmed) || /^(?:javascript|data|vbscript|blob|file):/i.test(trimmed)) {
       return '#';
     }
     if (typeof YTFolderUtils !== 'undefined' && YTFolderUtils && typeof YTFolderUtils.sanitizeUrl === 'function') {
       return YTFolderUtils.sanitizeUrl(trimmed);
     }
-    if (trimmed.startsWith('/')) {
+    if (/^\/(?![/\\])[^\s\\<>'"`\x00-\x1F]*$/.test(trimmed)) {
       return escapeHtml(trimmed);
     }
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '#';
         const host = parsed.hostname.toLowerCase();
         if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
           return escapeHtml(trimmed);
@@ -182,8 +183,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (!url || typeof url !== 'string') return '';
     let trimmed = url.trim();
-    if (/[\s<>"'`]/.test(trimmed)) return '';
-    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    if (!trimmed || trimmed.length > 2048 || /[\s<>"'`\\]/.test(trimmed)) return '';
+    if (trimmed === DEFAULT_AVATAR) {
       return trimmed;
     }
     if (/^\/\/(?:yt3\.googleusercontent\.com|yt3\.ggpht\.com)\//i.test(trimmed)) {
@@ -192,6 +193,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (parsed.username || parsed.password) return '';
         const host = parsed.hostname.toLowerCase();
         const allowedHosts = ['yt3.ggpht.com', 'yt3.googleusercontent.com', 'lh3.googleusercontent.com', 'ytimg.com', 'youtube.com', 'gstatic.com'];
         if (allowedHosts.some(h => host === h || host.endsWith('.' + h))) {
@@ -505,7 +507,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function openOrSwitchToFeed(folderId = null) {
-    chrome.tabs.query({ url: '*://*.youtube.com/*' }, (tabs) => {
+    chrome.tabs.query({ url: 'https://www.youtube.com/*' }, (tabs) => {
       const feedTab = tabs.find(t => t.url && t.url.includes('/feed/subscriptions'));
       if (feedTab) {
         chrome.tabs.update(feedTab.id, { active: true });

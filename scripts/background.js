@@ -22,14 +22,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === 'STORAGE_UPDATED') {
     if (typeof chrome.tabs?.query === 'function') {
-      chrome.tabs.query({ url: '*://*.youtube.com/*' }, (tabs) => {
+      chrome.tabs.query({ url: 'https://www.youtube.com/*' }, (tabs) => {
         if (!Array.isArray(tabs)) return;
         for (const tab of tabs) {
           if (tab.id && tab.id !== sender?.tab?.id) {
             try {
               const p = chrome.tabs.sendMessage(tab.id, { action: 'STORAGE_UPDATED' });
               if (p && typeof p.catch === 'function') p.catch(() => {});
-            } catch (e) {}
+            } catch (err) {
+              console.warn('[YT-Folders SW] Failed to notify tab:', tab.id, err);
+            }
           }
         }
       });

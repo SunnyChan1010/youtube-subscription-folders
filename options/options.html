@@ -10,39 +10,27 @@
   <!-- Top App Header -->
   <header class="app-header">
     <div class="header-brand">
-      <img src="../icons/icon-48.png" alt="Logo" class="brand-icon" style="width: 34px; height: 34px; border-radius: 8px; object-fit: contain;" />
-      <div>
-        <div class="brand-title">YouTube 訂閱分組管理後台</div>
-        <div class="brand-subtitle">快速分類頻道、建立自訂資料夾與備份管理</div>
-      </div>
+      <img src="../icons/icon-48.png" alt="Logo" class="brand-icon" />
+      <div class="brand-title">YouTube 訂閱分組管理</div>
     </div>
     <div class="header-actions">
-      <button class="btn btn-primary" id="btn-sync-subscriptions" title="從目前登入的 YouTube 帳號同步所有已訂閱頻道（支援多帳號與品牌帳戶）"><span>🔄</span><span>同步 YouTube 訂閱</span></button>
-      <button id="btn-auto-categorize" class="btn btn-secondary" title="根據各資料夾設定的自動歸類關鍵字，一鍵將未分類頻道自動歸入對應資料夾">✨ 智慧自動歸類</button>
-      <button class="btn btn-secondary" id="btn-cloud-sync" title="透過 Chrome 雲端同步骨架 (chrome.storage.sync)">
-        <span>☁️</span>
-        <span>雲端同步</span>
+      <button type="button" class="btn btn-primary" id="btn-sync-subscriptions" title="從目前登入的 YouTube 帳號同步所有已訂閱頻道（支援多帳號與品牌帳戶）"><span>🔄</span><span>同步訂閱</span></button>
+      <button type="button" id="btn-auto-categorize" class="btn btn-secondary" title="依各分組設定的關鍵字，將未分類頻道自動歸組">自動歸類</button>
+      <button type="button" class="btn btn-secondary" id="btn-create-folder">新增分組</button>
+      <button type="button" class="btn btn-secondary opt-menu-trigger" id="btn-more-tools" aria-haspopup="menu" aria-expanded="false" commandfor="more-tools-menu" command="toggle-popover">
+        <span>更多工具</span>
+        <span class="opt-menu-caret" aria-hidden="true">▾</span>
       </button>
-      <button class="btn btn-secondary" id="btn-check-unsubscribed" title="檢查所有分組中已在 YouTube 取消訂閱的頻道並清理">
-        <span>🔍</span>
-        <span>檢查退訂頻道</span>
-      </button>
-      <button class="btn btn-secondary" id="btn-clean-duplicates" title="檢查並清理重複頻道，以已分類優先保留">
-        <span>🧹</span>
-        <span>清理重複</span>
-      </button>
-      <button class="btn btn-secondary" id="btn-export-backup" title="將所有分組與頻道匯出成備份檔案">
-        <span>💾</span>
-        <span>匯出備份 (JSON)</span>
-      </button>
-      <button class="btn btn-secondary" id="btn-import-backup" title="從備份檔案還原分組與頻道">
-        <span>📥</span>
-        <span>匯入備份</span>
-      </button>
-      <button class="btn btn-primary" id="btn-create-folder">
-        <span>➕</span>
-        <span>建立新分組</span>
-      </button>
+      <div id="more-tools-menu" class="opt-popover" popover="auto">
+        <div class="opt-popover-menu" focusgroup="menu nomemory" aria-labelledby="btn-more-tools">
+          <button type="button" class="opt-menu-item" id="btn-cloud-sync" title="透過 Chrome 雲端同步骨架 (chrome.storage.sync)">雲端同步</button>
+          <button type="button" class="opt-menu-item" id="btn-check-unsubscribed" title="檢查所有分組中已在 YouTube 取消訂閱的頻道並清理">檢查退訂頻道</button>
+          <button type="button" class="opt-menu-item" id="btn-clean-duplicates" title="檢查並清理重複頻道，以已分類優先保留">清理重複頻道</button>
+          <hr class="opt-menu-sep" />
+          <button type="button" class="opt-menu-item" id="btn-export-backup" title="將所有分組與頻道匯出成備份檔案">匯出備份 (JSON)</button>
+          <button type="button" class="opt-menu-item" id="btn-import-backup" title="從備份檔案還原分組與頻道">匯入備份</button>
+        </div>
+      </div>
     </div>
   </header>
 
@@ -52,10 +40,10 @@
     <aside class="folders-panel">
       <div class="panel-header">
         <span class="panel-title">我的分組清單</span>
-        <span id="folder-count-badge" style="font-size: 12px; color: var(--text-secondary);">10 個分組</span>
+        <span id="folder-count-badge" class="opt-folder-count">10 個分組</span>
       </div>
-      <div style="padding: 0 16px 10px 16px;">
-        <input type="text" class="input-text" id="input-search-folders" placeholder="🔍 搜尋分組..." style="width: 100%; box-sizing: border-box; font-size: 12px; padding: 6px 10px;" />
+      <div class="opt-sidebar-search">
+        <input type="text" class="input-text opt-sidebar-search-input" id="input-search-folders" placeholder="搜尋分組..." />
       </div>
       <div class="folders-list" id="folders-list-el">
         <!-- Injected dynamically -->
@@ -73,29 +61,29 @@
           </div>
         </div>
         <div class="header-actions">
-          <button class="btn btn-secondary" id="btn-edit-active-folder">編輯此分組</button>
-          <button class="btn btn-danger" id="btn-delete-active-folder">刪除分組</button>
+          <button type="button" class="btn btn-secondary" id="btn-edit-active-folder">編輯此分組</button>
+          <button type="button" class="btn btn-danger" id="btn-delete-active-folder">刪除分組</button>
         </div>
       </div>
 
       <div class="channel-toolbar">
-        <input type="text" class="input-text" id="input-search-channels" placeholder="🔍 搜尋當前分組內的頻道..." />
-        <input type="text" class="input-text" id="input-add-channel-handle" placeholder="➕ 輸入頻道 handle (例如 @mkbhd) 或 ID 加入此組" style="max-width: 380px;" />
-        <button class="btn btn-primary" id="btn-add-channel-submit">加入頻道</button>
+        <input type="text" class="input-text" id="input-search-channels" placeholder="搜尋當前分組內的頻道..." />
+        <input type="text" class="input-text opt-add-channel-input" id="input-add-channel-handle" placeholder="輸入頻道 @handle 或 UC ID 加入此組" />
+        <button type="button" class="btn btn-primary" id="btn-add-channel-submit">加入頻道</button>
       </div>
 
       <!-- Bulk Action Bar -->
-      <div class="bulk-action-bar" id="bulk-action-bar" style="display: none; padding: 10px 16px; background: rgba(33, 150, 243, 0.08); border: 1px solid rgba(33, 150, 243, 0.25); border-radius: 8px; margin-bottom: 12px; align-items: center; justify-content: space-between;">
-        <div style="display: flex; gap: 10px; align-items: center;">
-          <input type="checkbox" id="bulk-select-all" style="cursor: pointer;" />
-          <span id="bulk-selection-count" style="font-size: 13px; font-weight: 500;">已選擇 0 個頻道</span>
+      <div class="bulk-action-bar" id="bulk-action-bar" style="display: none;">
+        <div class="opt-bulk-left">
+          <input type="checkbox" id="bulk-select-all" class="opt-checkbox" />
+          <span id="bulk-selection-count" class="opt-bulk-count">已選擇 0 個頻道</span>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center;">
-          <select id="bulk-folder-select" class="input-text" style="font-size: 12.5px; padding: 4px 8px; width: 140px;">
+        <div class="opt-bulk-right">
+          <select id="bulk-folder-select" class="input-text opt-bulk-select">
             <option value="">移動至分組...</option>
           </select>
-          <button class="btn btn-secondary btn-xs" id="bulk-btn-apply-folder">移動</button>
-          <button class="btn btn-danger btn-xs" id="bulk-btn-remove-selected">自此分組移除</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="bulk-btn-apply-folder">移動</button>
+          <button type="button" class="btn btn-danger btn-xs" id="bulk-btn-remove-selected">自此分組移除</button>
         </div>
       </div>
 
@@ -128,147 +116,130 @@
         <input type="text" class="input-text" id="modal-input-keywords" placeholder="例如: AI, 程式, Python, 科技" />
       </div>
       <div class="modal-actions">
-        <button class="btn btn-secondary" id="modal-btn-cancel">取消</button>
-        <button class="btn btn-primary" id="modal-btn-save">儲存</button>
+        <button type="button" class="btn btn-secondary" id="modal-btn-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="modal-btn-save">儲存</button>
       </div>
     </div>
   </div>
 
   <!-- Backup Import Modal -->
   <div class="modal-overlay" id="import-modal">
-    <div class="modal-content" style="width: 520px;">
+    <div class="modal-content opt-modal-medium">
       <div class="modal-title">匯入分組備份 (JSON)</div>
       <div class="form-group">
-        <label class="form-label">選擇本機 JSON 檔案</label>
-        <input type="file" id="import-file-input" accept=".json" style="color: var(--text-secondary); margin-bottom: 8px;" />
+        <label class="form-label">本機 JSON 檔案</label>
+        <input type="file" id="import-file-input" accept=".json" class="opt-file-input" />
       </div>
       <div class="form-group">
-        <label class="form-label">或直接貼上備份 JSON 代碼</label>
-        <textarea id="import-textarea" class="input-text" style="height: 100px; resize: vertical; font-family: monospace; font-size: 12px;" placeholder="{ &quot;folders&quot;: [...], &quot;channels&quot;: [...] }"></textarea>
+        <label class="form-label">或貼上備份 JSON</label>
+        <textarea id="import-textarea" class="input-text opt-import-textarea" placeholder="{ &quot;folders&quot;: [...], &quot;channels&quot;: [...] }"></textarea>
       </div>
-      <div class="form-group" style="gap: 8px; margin-top: 4px;">
-        <label class="form-label">匯入方式</label>
-        <div style="display: flex; gap: 20px; font-size: 13px;">
-          <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+      <div class="form-group opt-import-mode-group">
+        <label class="form-label">匯入模式</label>
+        <div class="opt-radio-row">
+          <label class="opt-option-row">
             <input type="radio" name="import-mode" value="overwrite" checked />
             <span>覆蓋現有分組</span>
           </label>
-          <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+          <label class="opt-option-row">
             <input type="radio" name="import-mode" value="merge" />
             <span>與現有分組合併</span>
           </label>
         </div>
       </div>
-      <div class="form-group" style="gap: 8px; margin-top: 4px; padding: 10px 12px; background: rgba(255,255,255,0.04); border-radius: 8px; border: 1px solid var(--border);">
-        <label class="form-label" style="color: #ff4d4f; font-weight: 600;">✨ 重複檢查與清理規則</label>
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer;">
+      <div class="form-group opt-import-options">
+        <label class="form-label">整理與同步選項</label>
+        <label class="opt-option-row">
           <input type="checkbox" id="import-opt-dedup-categorized" checked />
-          <span>以已分類的頻道優先保留，自動刪除未分類之多餘重複項</span>
+          <span>保留已分類頻道，移除未分類重複項</span>
         </label>
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer;">
+        <label class="opt-option-row">
           <input type="checkbox" id="import-opt-single-folder" checked />
-          <span>嚴格單一分組模式（若頻道出現在多個分組，僅保留於首個分組）</span>
+          <span>單一分組模式（跨分組重複只保留首個分組）</span>
         </label>
-      </div>
-      <div class="form-group" style="gap: 8px; margin-top: 4px; padding: 10px 12px; background: rgba(33, 150, 243, 0.08); border-radius: 8px; border: 1px solid rgba(33, 150, 243, 0.25);">
-        <label class="form-label" style="color: #2196f3; font-weight: 600;">🔔 訂閱狀態比對與自動訂閱</label>
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer;">
+        <label class="opt-option-row">
           <input type="checkbox" id="import-opt-auto-subscribe" checked />
-          <span>比對現有訂閱：若備份內包含未訂閱的頻道，自動加入分組並同步加入 YouTube 訂閱</span>
+          <span>自動訂閱備份中尚未訂閱的頻道</span>
         </label>
-      </div>
-      <div class="form-group" style="gap: 8px; margin-top: 4px; padding: 10px 12px; background: rgba(255, 77, 79, 0.08); border-radius: 8px; border: 1px solid rgba(255, 77, 79, 0.25);">
-        <label class="form-label" style="color: #ff4d4f; font-weight: 600;">⚠️ 檢查已刪除頻道與取消訂閱</label>
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer;">
+        <label class="opt-option-row">
           <input type="checkbox" id="import-opt-check-unsubscribed" checked />
-          <span>檢查已刪除頻道：若目前仍訂閱但備份中已沒有該頻道，詢問是否取消訂閱</span>
+          <span>檢查已訂閱但備份中缺少的頻道，詢問是否退訂</span>
         </label>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-secondary" id="import-btn-cancel">取消</button>
-        <button class="btn btn-primary" id="import-btn-confirm">確認匯入</button>
+        <button type="button" class="btn btn-secondary" id="import-btn-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="import-btn-confirm">確認匯入</button>
       </div>
     </div>
   </div>
 
   <!-- Unsubscribe Confirmation Modal -->
   <div class="modal-overlay" id="unsubscribe-confirm-modal">
-    <div class="modal-content" style="width: 580px; max-height: 85vh; display: flex; flex-direction: column;">
-      <div class="modal-title" style="color: #ff4d4f; display: flex; align-items: center; gap: 8px;">
-        <span>⚠️ 取消訂閱確認</span>
-      </div>
-      <div style="font-size: 13.5px; color: var(--text-primary); line-height: 1.5;">
-        檢測到以下頻道在您目前的 YouTube 帳號中仍處於「已訂閱」狀態，但<strong>匯入的備份資料中已不存在（或已刪除）</strong>。<br />
-        請勾選您希望同步<strong>取消訂閱</strong>的頻道：
+    <div class="modal-content opt-modal-wide">
+      <div class="modal-title opt-modal-title-danger">取消訂閱確認</div>
+      <div class="opt-modal-desc">
+        以下頻道目前仍為「已訂閱」，但匯入的備份中已不存在。請勾選要同步取消訂閱的頻道：
       </div>
 
       <div class="unsub-toolbar">
-        <div style="display: flex; gap: 8px; align-items: center;">
+        <div class="opt-toolbar-group">
           <button type="button" class="btn btn-secondary btn-xs" id="unsub-btn-select-all">全選</button>
           <button type="button" class="btn btn-secondary btn-xs" id="unsub-btn-deselect-all">取消全選</button>
         </div>
-        <div id="unsub-selected-counter" style="font-size: 12.5px; color: var(--text-secondary);">
-          已選擇 0 個頻道
-        </div>
+        <div id="unsub-selected-counter" class="opt-counter-text">已選擇 0 個頻道</div>
       </div>
 
       <div class="unsub-channels-list" id="unsub-channels-list">
         <!-- Dynamically injected channel items -->
       </div>
 
-      <div class="modal-actions" style="margin-top: 12px; justify-content: space-between;">
-        <button class="btn btn-secondary" id="unsub-modal-btn-skip">略過（保留所有訂閱）</button>
-        <button class="btn btn-primary" id="unsub-modal-btn-confirm" style="background: #e53935; border-color: #d32f2f;">確認取消所選訂閱 (0)</button>
+      <div class="modal-actions opt-modal-actions-split">
+        <button type="button" class="btn btn-secondary" id="unsub-modal-btn-skip">略過（保留所有訂閱）</button>
+        <button type="button" class="btn btn-primary opt-btn-danger-solid" id="unsub-modal-btn-confirm">確認取消所選訂閱 (0)</button>
       </div>
     </div>
   </div>
 
   <!-- Auto-Subscribe Progress Modal -->
   <div class="modal-overlay" id="subscribe-progress-modal">
-    <div class="modal-content" style="width: 480px; text-align: center;">
-      <div class="modal-title" id="progress-modal-title">🔔 正在同步 YouTube 訂閱</div>
-      <div style="font-size: 14px; margin: 12px 0 6px; color: var(--text-primary); font-weight: 500;" id="progress-modal-channel-name">正在比對訂閱狀態...</div>
-      <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 16px;" id="progress-modal-counter">準備中...</div>
-      
-      <!-- Progress Bar Track -->
-      <div style="width: 100%; height: 10px; background: rgba(255,255,255,0.1); border-radius: 5px; overflow: hidden; margin-bottom: 20px;">
-        <div id="progress-modal-bar" style="width: 0%; height: 100%; background: linear-gradient(90deg, #2196f3, #4caf50); border-radius: 5px; transition: width 0.3s ease;"></div>
+    <div class="modal-content opt-modal-progress">
+      <div class="modal-title" id="progress-modal-title">正在同步 YouTube 訂閱</div>
+      <div class="opt-progress-channel" id="progress-modal-channel-name">正在比對訂閱狀態...</div>
+      <div class="opt-progress-counter" id="progress-modal-counter">準備中...</div>
+
+      <div class="opt-progress-track">
+        <div id="progress-modal-bar" class="opt-progress-bar"></div>
       </div>
 
-      <div style="display: flex; justify-content: center; gap: 12px;">
-        <button class="btn btn-secondary" id="progress-modal-btn-cancel">中斷訂閱</button>
+      <div class="opt-progress-actions">
+        <button type="button" class="btn btn-secondary" id="progress-modal-btn-cancel">中斷訂閱</button>
       </div>
     </div>
   </div>
 
   <!-- Check & Clean Unsubscribed Channels Modal -->
   <div class="modal-overlay" id="cleanup-unsubscribed-modal">
-    <div class="modal-content" style="width: 580px; max-height: 85vh; display: flex; flex-direction: column;">
-      <div class="modal-title" style="color: #ff4d4f; display: flex; align-items: center; gap: 8px;">
-        <span>🧹 清理已退訂頻道</span>
-      </div>
-      <div style="font-size: 13.5px; color: var(--text-primary); line-height: 1.5;">
-        比對 YouTube 最新訂閱狀態後，發現以下頻道在您目前的 YouTube 帳號中<strong>已經取消訂閱</strong>，但仍留在擴充功能的分組中。<br />
-        請勾選您希望<strong>自所有分組中徹底清除</strong>的頻道：
+    <div class="modal-content opt-modal-wide">
+      <div class="modal-title opt-modal-title-danger">清理已退訂頻道</div>
+      <div class="opt-modal-desc">
+        以下頻道在目前 YouTube 帳號中已取消訂閱，請勾選要自所有分組清除的頻道：
       </div>
 
       <div class="unsub-toolbar">
-        <div style="display: flex; gap: 8px; align-items: center;">
+        <div class="opt-toolbar-group">
           <button type="button" class="btn btn-secondary btn-xs" id="cleanup-btn-select-all">全選</button>
           <button type="button" class="btn btn-secondary btn-xs" id="cleanup-btn-deselect-all">取消全選</button>
         </div>
-        <div id="cleanup-selected-counter" style="font-size: 12.5px; color: var(--text-secondary);">
-          已選擇 0 個頻道
-        </div>
+        <div id="cleanup-selected-counter" class="opt-counter-text">已選擇 0 個頻道</div>
       </div>
 
       <div class="unsub-channels-list" id="cleanup-channels-list">
         <!-- Dynamically injected channel items -->
       </div>
 
-      <div class="modal-actions" style="margin-top: 12px; justify-content: space-between;">
-        <button class="btn btn-secondary" id="cleanup-modal-btn-cancel">取消（保留）</button>
-        <button class="btn btn-primary" id="cleanup-modal-btn-confirm" style="background: #e53935; border-color: #d32f2f;">確認自所有分組清除 (0)</button>
+      <div class="modal-actions opt-modal-actions-split">
+        <button type="button" class="btn btn-secondary" id="cleanup-modal-btn-cancel">取消（保留）</button>
+        <button type="button" class="btn btn-primary opt-btn-danger-solid" id="cleanup-modal-btn-confirm">確認自所有分組清除 (0)</button>
       </div>
     </div>
   </div>
