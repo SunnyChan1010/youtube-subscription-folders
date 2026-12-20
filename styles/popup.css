@@ -1,14 +1,15 @@
 /* Popup Styles */
 :root {
+  color-scheme: dark;
   --bg-primary: #0f0f0f;
   --bg-secondary: #212121;
   --bg-card: #272727;
   --bg-card-hover: #333333;
   --text-primary: #f1f1f1;
-  --text-secondary: #aaaaaa;
-  --accent: #ff0033;
-  --accent-hover: #cc0000;
-  --border: rgba(255, 255, 255, 0.1);
+  --text-secondary: #b0b0b0;
+  --accent: #d9002b;
+  --accent-hover: #b80024;
+  --border: rgba(255, 255, 255, 0.12);
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 16px;
@@ -48,7 +49,11 @@ body {
 }
 
 .popup-title-icon {
-  font-size: 18px;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  object-fit: contain;
+  vertical-align: middle;
 }
 
 .popup-actions {
@@ -67,7 +72,7 @@ body {
   align-items: center;
   justify-content: center;
   font-size: 14px;
-  transition: all 0.2s;
+  transition: background-color 0.15s, color 0.15s;
 }
 
 .icon-btn:hover {
@@ -106,6 +111,29 @@ body {
   padding: 6px 16px 10px 16px;
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.stats-meta-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.stats-uncat-btn {
+  background: rgba(255, 193, 7, 0.15);
+  color: #ffd54f;
+  border: 1px solid rgba(255, 193, 7, 0.38);
+  border-radius: 10px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.stats-uncat-btn:hover {
+  background: rgba(255, 193, 7, 0.26);
 }
 
 .stats-Quick-toggle {
@@ -149,7 +177,9 @@ body {
   border-radius: var(--radius-md);
   padding: 10px 12px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
 }
 
 .folder-card:hover {
@@ -322,7 +352,9 @@ body {
   border-radius: var(--radius-md);
   background: var(--bg-secondary);
   border: 1px solid var(--border);
-  transition: background-color 0.15s;
+  transition: background-color 0.15s, border-color 0.15s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
 }
 
 .search-result-item:hover {
@@ -362,6 +394,9 @@ body {
   font-size: 11.5px;
   color: var(--text-secondary);
   margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .search-result-folders-wrap {
@@ -375,15 +410,15 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: rgba(255, 0, 51, 0.15);
-  color: #ff6b6b;
-  border: 1px solid rgba(255, 0, 51, 0.3);
+  background: rgba(217, 0, 43, 0.18);
+  color: #ff9e9e;
+  border: 1px solid rgba(255, 77, 109, 0.4);
   padding: 2px 8px;
   border-radius: 12px;
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background-color 0.15s, color 0.15s;
 }
 
 .search-folder-tag:hover {
@@ -415,11 +450,68 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transition: all 0.15s;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
 }
 
 .btn-search-action:hover {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+
+.popup-quick-assign {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  padding: 3px 6px;
+  max-width: 150px;
+}
+
+.popup-search-more-btn {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: center;
+  margin-top: 4px;
+}
+
+.popup-search-more-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+}
+
+.popup-toast {
+  position: fixed;
+  bottom: 58px;
+  left: 16px;
+  right: 16px;
+  background: #282828;
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  text-align: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  z-index: 1000;
+}
+
+.icon-btn:focus-visible,
+.folder-card:focus-visible,
+.folder-card-feed-btn:focus-visible,
+.search-folder-tag:focus-visible,
+.btn-primary:focus-visible,
+.btn-secondary:focus-visible,
+.btn-search-action:focus-visible,
+.stats-uncat-btn:focus-visible,
+.popup-search-more-btn:focus-visible {
+  outline: 2px solid #ff3358;
+  outline-offset: 2px;
 }

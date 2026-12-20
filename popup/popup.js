@@ -14,10 +14,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }, true);
 
-  await YTFolderStorage.init();
-
   const folderListEl = document.getElementById('folder-list');
   const statsTextEl = document.getElementById('stats-text');
+  const btnUncatShortcut = document.getElementById('btn-uncat-shortcut');
   const searchInput = document.getElementById('search-input');
   const chkHideWatched = document.getElementById('chk-hide-watched');
   const chkHideShorts = document.getElementById('chk-hide-shorts');
@@ -35,7 +34,38 @@ document.addEventListener('DOMContentLoaded', async () => {
   let popupIndexDirty = true;
   let cachedSearchableChannels = null;
   let searchDebounceTimer = null;
+  let searchComposing = false;
   let isPopupSyncing = false;
+  let popupToastTimer = null;
+
+  function showPopupToast(msg) {
+    let el = document.getElementById('popup-toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'popup-toast';
+      el.className = 'popup-toast';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.display = 'block';
+    if (popupToastTimer) clearTimeout(popupToastTimer);
+    popupToastTimer = setTimeout(() => {
+      el.style.display = 'none';
+    }, 2200);
+  }
+
+  function openOptionsToFolder(folderId = '') {
+    const path = folderId
+      ? `options/options.html?folder=${encodeURIComponent(folderId)}`
+      : 'options/options.html';
+    if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.create === 'function' && chrome.runtime?.getURL) {
+      chrome.tabs.create({ url: chrome.runtime.getURL(path) });
+    } else if (typeof chrome !== 'undefined' && chrome.runtime?.openOptionsPage) {
+      chrome.runtime.openOptionsPage();
+    }
+  }
 
   function normalizePopupHandle(h) {
     if (!h) return '';
@@ -234,13 +264,28 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (chkHideShorts) chkHideShorts.checked = !!settings.hideShorts;
     if (chkOnlyLive) chkOnlyLive.checked = !!settings.onlyShowLive || !!settings.onlyLive;
 
-    const totalAssigned = allFolders.reduce((acc, f) => acc + (f.channels?.length || 0), 0);
+    const uniqueAssigned = new Set();
+    for (const f of allFolders) {
+      if (!f || !Array.isArray(f.channels)) continue;
+      for (const cid of f.channels) {
+        if (cid) uniqueAssigned.add(String(cid).trim().toLowerCase());
+      }
+    }
+    const totalAssigned = uniqueAssigned.size;
     const uncatCount = Array.isArray(data.uncategorizedChannels)
       ? data.uncategorizedChannels.length
       : (typeof YTFolderStorage.computeUncategorizedChannels === 'function'
           ? YTFolderStorage.computeUncategorizedChannels(allFolders, allChannels).length
           : 0);
-    statsTextEl.textContent = `${allFolders.length} 個分組 · ${totalAssigned} 已歸類` + (uncatCount > 0 ? ` · ${uncatCount} 未分類` : '');
+    statsTextEl.textContent = `${allFolders.length} 個分組 · ${totalAssigned} 已歸類`;
+    if (btnUncatShortcut) {
+      if (uncatCount > 0) {
+        btnUncatShortcut.style.display = 'inline-block';
+        btnUncatShortcut.textContent = `${uncatCount} 未分類`;
+      } else {
+        btnUncatShortcut.style.display = 'none';
+      }
+    }
 
     renderList(searchInput.value);
   }
@@ -287,6 +332,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (emptyCtaBtn) {
         emptyCtaBtn.disabled = false;
+        const metaEl = emptyCtaBtn.querySelector('.folder-card-meta');
+        if (metaEl) metaEl.textContent = '點擊重試同步 YouTube 訂閱並自動分類';
       }
     } finally {
       isPopupSyncing = false;
@@ -297,9 +344,124 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function createFolderCardEl(folder) {
+    const count = folder.channels ? folder.channels.length : 0;
+    const card = document.createElement('div');
+    card.className = 'folder-card';
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
+    card.dataset.folderId = folder.id;
+    card.innerHTML = `
+      <div class="folder-card-main">
+        <span class="folder-card-icon">${escapeHtml(folder.icon || '📁')}</span>
+        <div class="folder-card-info">
+          <div class="folder-card-name">${escapeHtml(folder.name)}</div>
+          <div class="folder-card-meta">${count} 個頻道</div>
+        </div>
+      </div>
+      <button type="button" class="folder-card-feed-btn" data-feed-folder-id="${escapeHtml(folder.id)}" title="在 YouTube 動態牆只看此分組">
+        <span>📺 睇動態</span>
+      </button>
+    `;
+    return card;
+  }
+
+  let listDelegationBound = false;
+  function ensureListDelegation() {
+    if (listDelegationBound || !folderListEl) return;
+    listDelegationBound = true;
+
+    folderListEl.addEventListener('click', async (e) => {
+      if (e.target.closest('#popup-empty-sync-cta')) {
+        handlePopupSync();
+        return;
+      }
+      if (e.target.closest('.popup-search-more-btn')) {
+        openOptionsToFolder('__uncategorized__');
+        return;
+      }
+      const feedBtn = e.target.closest('.folder-card-feed-btn');
+      if (feedBtn) {
+        e.stopPropagation();
+        const fId = feedBtn.dataset.feedFolderId;
+        if (fId) {
+          await selectFeedFolderInStorage(fId);
+          await openOrSwitchToFeed(fId);
+        }
+        return;
+      }
+      const tag = e.target.closest('.search-folder-tag[data-folder-id]');
+      if (tag) {
+        e.stopPropagation();
+        const fId = tag.dataset.folderId;
+        await selectFeedFolderInStorage(fId);
+        await openOrSwitchToFeed(fId);
+        return;
+      }
+      const goBtn = e.target.closest('.btn-go-channel');
+      if (goBtn) {
+        e.stopPropagation();
+        const targetUrl = goBtn.dataset.channelUrl;
+        if (targetUrl && targetUrl !== '#') {
+          chrome.tabs.create({ url: targetUrl });
+        }
+        return;
+      }
+      const card = e.target.closest('.folder-card[data-folder-id]');
+      if (card && !e.target.closest('select, button')) {
+        openOptionsToFolder(card.dataset.folderId);
+      }
+    });
+
+    folderListEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.isComposing || e.keyCode === 229) return;
+      const card = e.target.closest('.folder-card[data-folder-id]');
+      if (card && !e.target.closest('button, select')) {
+        e.preventDefault();
+        openOptionsToFolder(card.dataset.folderId);
+        return;
+      }
+      const tag = e.target.closest('.search-folder-tag[data-folder-id]');
+      if (tag) {
+        e.preventDefault();
+        const fId = tag.dataset.folderId;
+        selectFeedFolderInStorage(fId).then(() => openOrSwitchToFeed(fId));
+      }
+    });
+
+    folderListEl.addEventListener('change', async (e) => {
+      const sel = e.target.closest('.popup-quick-assign');
+      if (!sel || !sel.value) return;
+      const targetFolderId = sel.value;
+      const chId = sel.dataset.chId || '';
+      const chHandle = sel.dataset.chHandle || '';
+      const chName = sel.dataset.chName || chHandle || chId;
+      const chAvatar = sel.dataset.chAvatar || '';
+      if (!chId && !chHandle) return;
+      sel.disabled = true;
+      try {
+        await YTFolderStorage.addChannelToFolder(targetFolderId, {
+          id: chId || chHandle,
+          handle: chHandle,
+          name: chName,
+          avatarUrl: chAvatar
+        });
+        const f = allFolders.find(item => item.id === targetFolderId);
+        showPopupToast(`已將「${chName}」加入「${f?.name || '分組'}」`);
+        await refreshData();
+      } catch (err) {
+        sel.disabled = false;
+        showPopupToast('指派失敗，請重試');
+      }
+    });
+  }
+
   function renderList(searchQuery = '') {
+    ensureListDelegation();
     const query = searchQuery.trim().toLowerCase();
     folderListEl.innerHTML = '';
+    const fragment = document.createDocumentFragment();
 
     if (!query) {
       if (Object.keys(allChannels).length === 0) {
@@ -317,40 +479,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             </div>
           </div>
         `;
-        ctaCard.addEventListener('click', handlePopupSync);
-        folderListEl.appendChild(ctaCard);
+        fragment.appendChild(ctaCard);
       }
 
       allFolders.forEach(folder => {
-        const count = folder.channels ? folder.channels.length : 0;
-        const card = document.createElement('div');
-        card.className = 'folder-card';
-        card.innerHTML = `
-          <div class="folder-card-main">
-            <span class="folder-card-icon">${escapeHtml(folder.icon || '📁')}</span>
-            <div class="folder-card-info">
-              <div class="folder-card-name">${escapeHtml(folder.name)}</div>
-              <div class="folder-card-meta">${count} 個頻道</div>
-            </div>
-          </div>
-          <button class="folder-card-feed-btn" title="在 YouTube 動態牆只看此分組">
-            <span>📺 睇動態</span>
-          </button>
-        `;
-
-        const feedBtn = card.querySelector('.folder-card-feed-btn');
-        feedBtn.onclick = async (e) => {
-          e.stopPropagation();
-          await selectFeedFolderInStorage(folder.id);
-          openOrSwitchToFeed(folder.id);
-        };
-
-        card.onclick = () => {
-          chrome.runtime.openOptionsPage();
-        };
-
-        folderListEl.appendChild(card);
+        fragment.appendChild(createFolderCardEl(folder));
       });
+      folderListEl.appendChild(fragment);
       return;
     }
 
@@ -388,33 +523,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const secTitle = document.createElement('div');
       secTitle.style.cssText = 'font-size: 12px; font-weight: 600; color: var(--text-secondary); padding: 4px 0 2px 0;';
       secTitle.textContent = `📁 符合的分組 (${matchedFolders.length})`;
-      folderListEl.appendChild(secTitle);
+      fragment.appendChild(secTitle);
 
       matchedFolders.forEach(folder => {
-        const count = folder.channels ? folder.channels.length : 0;
-        const card = document.createElement('div');
-        card.className = 'folder-card';
-        card.innerHTML = `
-          <div class="folder-card-main">
-            <span class="folder-card-icon">${escapeHtml(folder.icon || '📁')}</span>
-            <div class="folder-card-info">
-              <div class="folder-card-name">${escapeHtml(folder.name)}</div>
-              <div class="folder-card-meta">${count} 個頻道</div>
-            </div>
-          </div>
-          <button class="folder-card-feed-btn" title="在動態牆只看此分組">
-            <span>📺 睇動態</span>
-          </button>
-        `;
-        card.querySelector('.folder-card-feed-btn').onclick = async (e) => {
-          e.stopPropagation();
-          await selectFeedFolderInStorage(folder.id);
-          openOrSwitchToFeed(folder.id);
-        };
-        card.onclick = () => {
-          chrome.runtime.openOptionsPage();
-        };
-        folderListEl.appendChild(card);
+        fragment.appendChild(createFolderCardEl(folder));
       });
     }
 
@@ -422,9 +534,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       const secTitle = document.createElement('div');
       secTitle.style.cssText = 'font-size: 12px; font-weight: 600; color: var(--text-secondary); padding: 10px 0 4px 0;';
       secTitle.textContent = `📺 符合的頻道及所屬分組 (${matchedChannels.length})`;
-      folderListEl.appendChild(secTitle);
+      fragment.appendChild(secTitle);
 
       const defaultAvatar = DEFAULT_AVATAR;
+      const folderOptionsHtml = allFolders
+        .map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</option>`)
+        .join('');
+
       matchedChannels.slice(0, 25).forEach(ch => {
         const normHandle = normalizePopupHandle(ch.handle);
         const chLower = String(ch.id || '').trim().toLowerCase();
@@ -455,18 +571,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         let foldersHtml = '';
         if (inFolders.length > 0) {
           foldersHtml = inFolders.map(f =>
-            `<span class="search-folder-tag" data-folder-id="${escapeHtml(f.id)}" title="點擊在動態牆只看此分組">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</span>`
+            `<span class="search-folder-tag" role="button" tabindex="0" data-folder-id="${escapeHtml(f.id)}" title="點擊在動態牆只看此分組">${escapeHtml(f.icon || '📁')} ${escapeHtml(f.name)}</span>`
           ).join('');
         } else {
           foldersHtml = `<span class="search-folder-tag unassigned">尚未加入任何分組</span>`;
         }
 
+        const hasTarget = Boolean(ch.handle || ch.id);
+        const rawUrl = ch.handle
+          ? `https://www.youtube.com/${encodeURIComponent(ch.handle).replace(/^%40/, '@')}`
+          : (ch.id ? `https://www.youtube.com/channel/${encodeURIComponent(ch.id)}` : '#');
+        const safeTarget = hasTarget ? sanitizeUrl(rawUrl) : '#';
         const safeAvatar = sanitizeAvatarUrl(ch.avatarUrl) || defaultAvatar;
+
         item.innerHTML = `
           <div class="search-result-top">
-            <img class="search-result-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" alt="" />
+            <img class="search-result-avatar" src="${escapeHtml(safeAvatar)}" data-default-src="${escapeHtml(defaultAvatar)}" loading="lazy" decoding="async" alt="" />
             <div class="search-result-info">
-              <div class="search-result-name">${escapeHtml(ch.name || ch.handle)}</div>
+              <div class="search-result-name">${escapeHtml(ch.name || ch.handle || ch.id)}</div>
               <div class="search-result-handle">${escapeHtml(ch.handle || ch.id)}</div>
             </div>
           </div>
@@ -475,53 +597,57 @@ document.addEventListener('DOMContentLoaded', async () => {
             ${foldersHtml}
           </div>
           <div class="search-result-actions">
-            <button class="btn-search-action btn-go-channel" title="在 YouTube 打開此頻道">
-              <span>🔗 前往頻道</span>
-            </button>
+            ${safeTarget !== '#' ? `<button type="button" class="btn-search-action btn-go-channel" data-channel-url="${escapeHtml(rawUrl)}" title="在 YouTube 打開此頻道"><span>🔗 前往頻道</span></button>` : ''}
+            ${allFolders.length > 0 && hasTarget ? `<select class="popup-quick-assign" aria-label="加入分組" data-ch-id="${escapeHtml(ch.id || '')}" data-ch-handle="${escapeHtml(ch.handle || '')}" data-ch-name="${escapeHtml(ch.name || ch.handle || ch.id || '')}" data-ch-avatar="${escapeHtml(safeAvatar)}"><option value="">＋加入分組...</option>${folderOptionsHtml}</select>` : ''}
           </div>
         `;
 
-        item.querySelectorAll('.search-folder-tag[data-folder-id]').forEach(tag => {
-          tag.onclick = async (e) => {
-            e.stopPropagation();
-            const fId = tag.dataset.folderId;
-            await selectFeedFolderInStorage(fId);
-            openOrSwitchToFeed(fId);
-          };
-        });
-
-        item.querySelector('.btn-go-channel').onclick = (e) => {
-          e.stopPropagation();
-          const rawUrl = ch.handle
-            ? `https://www.youtube.com/${encodeURIComponent(ch.handle).replace(/^%40/, '@')}`
-            : `https://www.youtube.com/channel/${encodeURIComponent(ch.id)}`;
-          const safeTarget = sanitizeUrl(rawUrl);
-          if (safeTarget && safeTarget !== '#') {
-            chrome.tabs.create({ url: rawUrl });
-          }
-        };
-
-        folderListEl.appendChild(item);
+        fragment.appendChild(item);
       });
+
+      if (matchedChannels.length > 25) {
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'popup-search-more-btn';
+        moreBtn.textContent = `顯示前 25 / ${matchedChannels.length} 筆 — 在管理頁面檢視全部 →`;
+        fragment.appendChild(moreBtn);
+      }
+    }
+
+    folderListEl.appendChild(fragment);
+  }
+
+  async function openOrSwitchToFeed(folderId = null) {
+    try {
+      const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+      const feedTab = Array.isArray(tabs) ? tabs.find(t => t.url && t.url.includes('/feed/subscriptions')) : null;
+      if (feedTab) {
+        await chrome.tabs.update(feedTab.id, { active: true });
+        if (feedTab.windowId !== undefined && chrome.windows?.update) {
+          try { await chrome.windows.update(feedTab.windowId, { focused: true }); } catch (e) {}
+        }
+        try {
+          await chrome.tabs.sendMessage(feedTab.id, { action: 'SET_FILTER_FOLDER', folderId });
+        } catch (err) {
+          try { await chrome.tabs.reload(feedTab.id); } catch (e) {}
+        }
+      } else {
+        await chrome.tabs.create({ url: 'https://www.youtube.com/feed/subscriptions' });
+      }
+    } catch (e) {
+      try { chrome.tabs.create({ url: 'https://www.youtube.com/feed/subscriptions' }); } catch (err) {}
+    } finally {
+      window.close();
     }
   }
 
-  function openOrSwitchToFeed(folderId = null) {
-    chrome.tabs.query({ url: 'https://www.youtube.com/*' }, (tabs) => {
-      const feedTab = tabs.find(t => t.url && t.url.includes('/feed/subscriptions'));
-      if (feedTab) {
-        chrome.tabs.update(feedTab.id, { active: true });
-        chrome.tabs.sendMessage(feedTab.id, { action: 'SET_FILTER_FOLDER', folderId }).catch(() => {
-          chrome.tabs.reload(feedTab.id);
-        });
-      } else {
-        chrome.tabs.create({ url: 'https://www.youtube.com/feed/subscriptions' });
-      }
-      window.close();
-    });
-  }
-
+  searchInput.addEventListener('compositionstart', () => { searchComposing = true; });
+  searchInput.addEventListener('compositionend', () => {
+    searchComposing = false;
+    renderList(searchInput.value);
+  });
   searchInput.addEventListener('input', () => {
+    if (searchComposing) return;
     if (searchDebounceTimer) {
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
@@ -537,18 +663,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   chkHideWatched.addEventListener('change', async (e) => {
+    currentSettings.hideWatched = e.target.checked;
     await YTFolderStorage.updateSettings({ hideWatched: e.target.checked });
   });
 
   if (chkHideShorts) {
     chkHideShorts.addEventListener('change', async () => {
+      currentSettings.hideShorts = chkHideShorts.checked;
       await YTFolderStorage.updateSettings({ hideShorts: chkHideShorts.checked });
     });
   }
 
   if (chkOnlyLive) {
     chkOnlyLive.addEventListener('change', async () => {
+      currentSettings.onlyShowLive = chkOnlyLive.checked;
+      currentSettings.onlyLive = chkOnlyLive.checked;
       await YTFolderStorage.updateSettings({ onlyShowLive: chkOnlyLive.checked, onlyLive: chkOnlyLive.checked });
+    });
+  }
+
+  if (btnUncatShortcut) {
+    btnUncatShortcut.addEventListener('click', () => {
+      openOptionsToFolder('__uncategorized__');
     });
   }
 
@@ -561,11 +697,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   btnOpenOptions.addEventListener('click', () => {
-    chrome.runtime.openOptionsPage();
+    openOptionsToFolder();
   });
 
   btnManageAll.addEventListener('click', () => {
-    chrome.runtime.openOptionsPage();
+    openOptionsToFolder();
   });
 
   const popupInlineAdd = document.getElementById('popup-inline-add');
@@ -596,6 +732,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     await YTFolderStorage.addFolder({ name });
     hideInlineAddFolder();
     await refreshData();
+    showPopupToast(`已建立分組「${name}」`);
+    if (folderListEl) {
+      folderListEl.scrollTop = folderListEl.scrollHeight;
+    }
   }
 
   btnAddFolder.addEventListener('click', () => {
@@ -618,12 +758,30 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (inputNewFolderName) {
     inputNewFolderName.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        e.preventDefault();
         if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
         handleCreateFolder();
       } else if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         hideInlineAddFolder();
+      }
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
+      e.preventDefault();
+      if (searchInput) searchInput.focus();
+    }
+  });
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && (changes.yt_folders || changes.yt_channels || changes.yt_settings)) {
+        refreshData();
       }
     });
   }

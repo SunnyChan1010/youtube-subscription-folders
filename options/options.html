@@ -17,7 +17,7 @@
       <button type="button" class="btn btn-primary" id="btn-sync-subscriptions" title="從目前登入的 YouTube 帳號同步所有已訂閱頻道（支援多帳號與品牌帳戶）"><span>🔄</span><span>同步訂閱</span></button>
       <button type="button" id="btn-auto-categorize" class="btn btn-secondary" title="依各分組設定的關鍵字，將未分類頻道自動歸組">自動歸類</button>
       <button type="button" class="btn btn-secondary" id="btn-create-folder">新增分組</button>
-      <button type="button" class="btn btn-secondary opt-menu-trigger" id="btn-more-tools" aria-haspopup="menu" aria-expanded="false" commandfor="more-tools-menu" command="toggle-popover">
+      <button type="button" class="btn btn-secondary opt-menu-trigger" id="btn-more-tools" popovertarget="more-tools-menu" aria-haspopup="menu" aria-expanded="false" commandfor="more-tools-menu" command="toggle-popover">
         <span>更多工具</span>
         <span class="opt-menu-caret" aria-hidden="true">▾</span>
       </button>
@@ -40,7 +40,7 @@
     <aside class="folders-panel">
       <div class="panel-header">
         <span class="panel-title">我的分組清單</span>
-        <span id="folder-count-badge" class="opt-folder-count">10 個分組</span>
+        <span id="folder-count-badge" class="opt-folder-count">載入中...</span>
       </div>
       <div class="opt-sidebar-search">
         <input type="text" class="input-text opt-sidebar-search-input" id="input-search-folders" placeholder="搜尋分組..." />
@@ -67,8 +67,17 @@
       </div>
 
       <div class="channel-toolbar">
-        <input type="text" class="input-text" id="input-search-channels" placeholder="搜尋當前分組內的頻道..." />
-        <input type="text" class="input-text opt-add-channel-input" id="input-add-channel-handle" placeholder="輸入頻道 @handle 或 UC ID 加入此組" />
+        <input type="search" class="input-text" id="input-search-channels" placeholder="搜尋頻道（按 / 快速聚焦）..." aria-label="搜尋頻道" />
+        <label class="opt-option-row opt-global-search-label" title="開啟後搜尋所有分組與未分類頻道">
+          <input type="checkbox" id="chk-global-search" class="opt-checkbox" />
+          <span>全部範圍</span>
+        </label>
+        <select id="select-channel-sort" class="input-text opt-sort-select" aria-label="頻道排序方式">
+          <option value="default">預設順序</option>
+          <option value="name">名稱 A–Z</option>
+          <option value="handle">Handle A–Z</option>
+        </select>
+        <input type="text" class="input-text opt-add-channel-input" id="input-add-channel-handle" placeholder="輸入頻道 @handle 或 UC ID 加入此組" aria-label="輸入頻道 Handle 或 ID" />
         <button type="button" class="btn btn-primary" id="btn-add-channel-submit">加入頻道</button>
       </div>
 
@@ -95,47 +104,68 @@
     </section>
   </main>
 
-  <!-- Folder Edit / Create Modal -->
-  <div class="modal-overlay" id="folder-modal">
-    <div class="modal-content">
+  <!-- Folder Edit / Create Dialog (Native Top Layer) -->
+  <dialog class="opt-dialog" id="folder-modal" closedby="any" aria-labelledby="modal-folder-title">
+    <form class="modal-content" id="folder-modal-form" method="dialog">
       <div class="modal-title" id="modal-folder-title">建立新分組</div>
       <div class="form-group">
-        <label class="form-label">分組名稱</label>
-        <input type="text" class="input-text" id="modal-input-name" placeholder="例如: 🎮 電玩遊戲與實況" />
+        <label class="form-label" for="modal-input-name">分組名稱</label>
+        <input type="text" class="input-text" id="modal-input-name" placeholder="例如: 🎮 電玩遊戲與實況" required />
+      </div>
+      <div class="opt-form-row-split">
+        <div class="form-group opt-form-icon-col">
+          <label class="form-label" for="modal-input-icon">圖示</label>
+          <input type="text" class="input-text" id="modal-input-icon" placeholder="📁" maxlength="12" />
+        </div>
+        <div class="form-group opt-form-color-col">
+          <label class="form-label" for="modal-input-color">色標</label>
+          <div class="opt-color-row">
+            <input type="color" id="modal-input-color" class="opt-color-input" value="#2196f3" aria-label="選擇分組顏色" />
+            <div class="opt-emoji-chips" id="modal-emoji-chips">
+              <button type="button" class="opt-emoji-chip" data-emoji="💻" aria-label="使用電腦圖示">💻</button>
+              <button type="button" class="opt-emoji-chip" data-emoji="🎮" aria-label="使用遊戲圖示">🎮</button>
+              <button type="button" class="opt-emoji-chip" data-emoji="🎬" aria-label="使用電影圖示">🎬</button>
+              <button type="button" class="opt-emoji-chip" data-emoji="🧠" aria-label="使用知識圖示">🧠</button>
+              <button type="button" class="opt-emoji-chip" data-emoji="🎵" aria-label="使用音樂圖示">🎵</button>
+              <button type="button" class="opt-emoji-chip" data-emoji="⭐" aria-label="使用星號圖示">⭐</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="form-group">
-        <label class="form-label">圖示 (Emoji 或文字)</label>
-        <input type="text" class="input-text" id="modal-input-icon" placeholder="例如: 🎮、💻、🎵、⭐" maxlength="4" />
-      </div>
-      <div class="form-group">
-        <label class="form-label">描述 / 標籤說明</label>
+        <label class="form-label" for="modal-input-desc">描述 / 標籤說明</label>
         <input type="text" class="input-text" id="modal-input-desc" placeholder="簡述此分組包含的內容主題..." />
       </div>
       <div class="form-group">
-        <label class="form-label">智慧自動歸類關鍵字 (以逗號分隔，新訂閱自動入組)</label>
-        <input type="text" class="input-text" id="modal-input-keywords" placeholder="例如: AI, 程式, Python, 科技" />
+        <label class="form-label" for="modal-input-keywords">智慧自動歸類關鍵字（逗號分隔，支援 -排除詞 與 /正則/）</label>
+        <input type="text" class="input-text" id="modal-input-keywords" placeholder="例如: AI, 程式, Python, -shorts" />
+        <div class="opt-keywords-preview" id="modal-keywords-preview" aria-live="polite"></div>
       </div>
+      <label class="opt-option-row">
+        <input type="checkbox" id="modal-chk-auto-apply" class="opt-checkbox" checked />
+        <span>儲存後立即對未分類頻道套用此關鍵字</span>
+      </label>
       <div class="modal-actions">
         <button type="button" class="btn btn-secondary" id="modal-btn-cancel">取消</button>
-        <button type="button" class="btn btn-primary" id="modal-btn-save">儲存</button>
+        <button type="submit" class="btn btn-primary" id="modal-btn-save">儲存</button>
       </div>
-    </div>
-  </div>
+    </form>
+  </dialog>
 
-  <!-- Backup Import Modal -->
-  <div class="modal-overlay" id="import-modal">
+  <!-- Backup Import Dialog -->
+  <dialog class="opt-dialog" id="import-modal" closedby="any" aria-labelledby="import-modal-title">
     <div class="modal-content opt-modal-medium">
-      <div class="modal-title">匯入分組備份 (JSON)</div>
+      <div class="modal-title" id="import-modal-title">匯入分組備份 (JSON)</div>
       <div class="form-group">
-        <label class="form-label">本機 JSON 檔案</label>
+        <label class="form-label" for="import-file-input">本機 JSON 檔案</label>
         <input type="file" id="import-file-input" accept=".json" class="opt-file-input" />
       </div>
       <div class="form-group">
-        <label class="form-label">或貼上備份 JSON</label>
+        <label class="form-label" for="import-textarea">或貼上 / 拖曳備份 JSON</label>
         <textarea id="import-textarea" class="input-text opt-import-textarea" placeholder="{ &quot;folders&quot;: [...], &quot;channels&quot;: [...] }"></textarea>
       </div>
       <div class="form-group opt-import-mode-group">
-        <label class="form-label">匯入模式</label>
+        <span class="form-label">匯入模式</span>
         <div class="opt-radio-row">
           <label class="opt-option-row">
             <input type="radio" name="import-mode" value="overwrite" checked />
@@ -148,7 +178,7 @@
         </div>
       </div>
       <div class="form-group opt-import-options">
-        <label class="form-label">整理與同步選項</label>
+        <span class="form-label">整理與同步選項</span>
         <label class="opt-option-row">
           <input type="checkbox" id="import-opt-dedup-categorized" checked />
           <span>保留已分類頻道，移除未分類重複項</span>
@@ -171,12 +201,12 @@
         <button type="button" class="btn btn-primary" id="import-btn-confirm">確認匯入</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Unsubscribe Confirmation Modal -->
-  <div class="modal-overlay" id="unsubscribe-confirm-modal">
+  <!-- Unsubscribe Confirmation Dialog -->
+  <dialog class="opt-dialog" id="unsubscribe-confirm-modal" closedby="any" aria-labelledby="unsub-modal-title">
     <div class="modal-content opt-modal-wide">
-      <div class="modal-title opt-modal-title-danger">取消訂閱確認</div>
+      <div class="modal-title opt-modal-title-danger" id="unsub-modal-title">取消訂閱確認</div>
       <div class="opt-modal-desc">
         以下頻道目前仍為「已訂閱」，但匯入的備份中已不存在。請勾選要同步取消訂閱的頻道：
       </div>
@@ -198,16 +228,16 @@
         <button type="button" class="btn btn-primary opt-btn-danger-solid" id="unsub-modal-btn-confirm">確認取消所選訂閱 (0)</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Auto-Subscribe Progress Modal -->
-  <div class="modal-overlay" id="subscribe-progress-modal">
+  <!-- Auto-Subscribe Progress Dialog -->
+  <dialog class="opt-dialog" id="subscribe-progress-modal" closedby="none" aria-labelledby="progress-modal-title">
     <div class="modal-content opt-modal-progress">
       <div class="modal-title" id="progress-modal-title">正在同步 YouTube 訂閱</div>
       <div class="opt-progress-channel" id="progress-modal-channel-name">正在比對訂閱狀態...</div>
       <div class="opt-progress-counter" id="progress-modal-counter">準備中...</div>
 
-      <div class="opt-progress-track">
+      <div class="opt-progress-track" role="progressbar" id="progress-modal-track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
         <div id="progress-modal-bar" class="opt-progress-bar"></div>
       </div>
 
@@ -215,12 +245,12 @@
         <button type="button" class="btn btn-secondary" id="progress-modal-btn-cancel">中斷訂閱</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Check & Clean Unsubscribed Channels Modal -->
-  <div class="modal-overlay" id="cleanup-unsubscribed-modal">
+  <!-- Check & Clean Unsubscribed Channels Dialog -->
+  <dialog class="opt-dialog" id="cleanup-unsubscribed-modal" closedby="any" aria-labelledby="cleanup-modal-title">
     <div class="modal-content opt-modal-wide">
-      <div class="modal-title opt-modal-title-danger">清理已退訂頻道</div>
+      <div class="modal-title opt-modal-title-danger" id="cleanup-modal-title">清理已退訂頻道</div>
       <div class="opt-modal-desc">
         以下頻道在目前 YouTube 帳號中已取消訂閱，請勾選要自所有分組清除的頻道：
       </div>
@@ -242,7 +272,19 @@
         <button type="button" class="btn btn-primary opt-btn-danger-solid" id="cleanup-modal-btn-confirm">確認自所有分組清除 (0)</button>
       </div>
     </div>
-  </div>
+  </dialog>
+
+  <!-- Reusable Non-blocking Confirm / Summary Dialog -->
+  <dialog class="opt-dialog" id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+    <div class="modal-content opt-modal-medium">
+      <div class="modal-title" id="confirm-dialog-title">確認操作</div>
+      <div class="opt-modal-desc opt-prewrap" id="confirm-dialog-message"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="confirm-dialog-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="confirm-dialog-ok">確定</button>
+      </div>
+    </div>
+  </dialog>
 
   <script src="../scripts/initial_data.js"></script>
   <script src="../scripts/storage.js"></script>

@@ -104,6 +104,7 @@ function isSafeRegexPattern(pattern, flags = '') {
   const stack = [];
   let inCharClass = false;
   let totalQuantifiers = 0;
+  let unboundedWildcards = 0;
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -139,7 +140,11 @@ function isSafeRegexPattern(pattern, flags = '') {
       }
     } else if (ch === '*' || ch === '+' || ch === '{') {
       totalQuantifiers++;
-      if (totalQuantifiers > 4) return false;
+      if (totalQuantifiers > 3) return false;
+      if (i > 0 && pattern[i - 1] === '.' && (ch === '*' || ch === '+')) {
+        unboundedWildcards++;
+        if (unboundedWildcards > 2) return false;
+      }
       if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
     }
   }
@@ -215,7 +220,8 @@ function sanitizeFolderColor(color) {
 function sanitizeFolderIcon(icon) {
   if (!icon || typeof icon !== 'string') return '📁';
   const clean = icon.replace(/[<>"'&]/g, '').trim();
-  return clean ? clean.slice(0, 10) : '📁';
+  if (!clean) return '📁';
+  return Array.from(clean).slice(0, 10).join('');
 }
 
 const LEADING_EMOJI_RE = /^((?:[\u{1F1E6}-\u{1F1FF}]{2})|(?:(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F)?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F)?)*))\s*/u;
@@ -250,6 +256,8 @@ function normalizeFolderIconAndName(rawName, rawIcon) {
     const stripped = name.slice(icon.length).trim();
     if (stripped.length > 0) {
       name = stripped;
+    } else if (name === icon) {
+      name = '未命名分組';
     }
   }
 

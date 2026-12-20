@@ -6,19 +6,88 @@
 
 const YTSubscriptionService = (() => {
   const MAX_RESOLVED_CACHE_SIZE = 4000;
+  const MAX_NEGATIVE_CACHE_SIZE = 500;
+  const NEGATIVE_CACHE_TTL_MS = 60000;
+  const LOCAL_INDEX_TTL_MS = 30000;
   const SHARED_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   let cachedSession = null;
   let cachedSubscribedChannels = null;
   let lastSubscribedFetchTime = 0;
   const resolvedChannelCache = new Map();
+  const negativeResolveCache = new Map();
   const subscribedChannelIndex = new Map();
-  const localChannelsIndexCache = new WeakMap();
+  let cachedLocalIndex = null;
+  let cachedLocalIndexSource = null;
+  let cachedLocalIndexTime = 0;
+  let hasStorageOnChangedListener = false;
+  let acquireTabInFlight = null;
+
+  // Invalidate module-scoped local channel index automatically when yt_channels updates
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+    try {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local' && changes && changes.yt_channels) {
+          cachedLocalIndex = null;
+          cachedLocalIndexSource = null;
+          cachedLocalIndexTime = 0;
+        }
+      });
+      hasStorageOnChangedListener = true;
+    } catch (e) {}
+  }
+
+  function decodeHtmlEntitiesBasic(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#x27;/gi, "'");
+  }
+
+  function getActiveOrigin() {
+    if (isYouTubePageContext() && typeof window !== 'undefined' && window.location && window.location.origin) {
+      return window.location.origin;
+    }
+    return 'https://www.youtube.com';
+  }
+
+  function setNegativeResolveCache(key) {
+    if (!key) return;
+    if (negativeResolveCache.has(key)) negativeResolveCache.delete(key);
+    else if (negativeResolveCache.size >= MAX_NEGATIVE_CACHE_SIZE) {
+      const oldest = negativeResolveCache.keys().next().value;
+      if (oldest !== undefined) negativeResolveCache.delete(oldest);
+    }
+    negativeResolveCache.set(key, Date.now());
+  }
+
+  function isNegativeCached(key) {
+    if (!key) return false;
+    const ts = negativeResolveCache.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > NEGATIVE_CACHE_TTL_MS) {
+      negativeResolveCache.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function invalidateLocalChannelsIndex() {
+    cachedLocalIndex = null;
+    cachedLocalIndexSource = null;
+    cachedLocalIndexTime = 0;
+  }
 
   function getOrBuildLocalChannelsIndex(localChannels) {
     if (!localChannels || typeof localChannels !== 'object') return null;
-    let idx = localChannelsIndexCache.get(localChannels);
-    if (idx) return idx;
-    idx = new Map();
+    const isFresh = cachedLocalIndex && (Date.now() - cachedLocalIndexTime < LOCAL_INDEX_TTL_MS);
+    if (isFresh && (hasStorageOnChangedListener || cachedLocalIndexSource === localChannels)) {
+      return cachedLocalIndex;
+    }
+    const idx = new Map();
     const entries = Object.values(localChannels);
     for (let i = 0; i < entries.length; i++) {
       const ch = entries[i];
@@ -30,21 +99,26 @@ const YTSubscriptionService = (() => {
         idx.set(hLower.replace(/^@/, ''), ch);
       }
     }
-    localChannelsIndexCache.set(localChannels, idx);
+    cachedLocalIndex = idx;
+    cachedLocalIndexSource = localChannels;
+    cachedLocalIndexTime = Date.now();
     return idx;
   }
 
   /**
-   * Stores a resolved channel entry in memory with FIFO eviction at MAX_RESOLVED_CACHE_SIZE.
+   * Stores a resolved channel entry in memory with LRU eviction at MAX_RESOLVED_CACHE_SIZE.
    */
   function setResolvedChannelCache(key, val) {
     if (!key) return;
-    if (!resolvedChannelCache.has(key) && resolvedChannelCache.size >= MAX_RESOLVED_CACHE_SIZE) {
+    if (resolvedChannelCache.has(key)) {
+      resolvedChannelCache.delete(key);
+    } else if (resolvedChannelCache.size >= MAX_RESOLVED_CACHE_SIZE) {
       const oldestKey = resolvedChannelCache.keys().next().value;
       if (oldestKey !== undefined) {
         resolvedChannelCache.delete(oldestKey);
       }
     }
+    negativeResolveCache.delete(key);
     resolvedChannelCache.set(key, val);
   }
 
@@ -361,9 +435,14 @@ const YTSubscriptionService = (() => {
       try {
         const scripts = document.querySelectorAll('script');
         for (const s of scripts) {
-          extractYtConfigFromText(s.textContent || '', acc);
+          const text = s.textContent || '';
+          if (text.length > 500000 && acc.apiKey && acc.clientVersion) continue;
+          extractYtConfigFromText(text, acc);
           if (acc.apiKey && acc.clientVersion && acc.visitorData && acc.sessionIndex && acc.delegatedSessionId) {
             break;
+          }
+          if (acc.apiKey && acc.clientVersion && acc.visitorData && acc.sessionIndex && acc.loggedIn !== null && !text.includes('DELEGATED_SESSION_ID')) {
+            continue;
           }
         }
       } catch (e) {}
@@ -373,12 +452,12 @@ const YTSubscriptionService = (() => {
     if ((!acc.apiKey || !acc.visitorData) && typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.query) {
       try {
         const rawTabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
-        const tabs = sortYouTubeTabs(rawTabs);
+        const tabs = sortYouTubeTabs(rawTabs).filter(t => t && t.id && !t.discarded);
         for (const tab of tabs) {
           if (tab.id) {
             try {
               const res = await new Promise((resolve) => {
-                const timer = setTimeout(() => resolve(null), 4000);
+                const timer = setTimeout(() => resolve(null), 2500);
                 chrome.tabs.sendMessage(tab.id, { action: 'GET_YT_CONFIG' }, (r) => {
                   clearTimeout(timer);
                   if (chrome.runtime.lastError) resolve(null);
@@ -398,7 +477,9 @@ const YTSubscriptionService = (() => {
                 if ((acc.loggedIn === null || acc.loggedIn === undefined) && typeof res.loggedIn === 'boolean') {
                   acc.loggedIn = res.loggedIn;
                 }
-                break;
+                if (res.loggedIn !== false) {
+                  break;
+                }
               }
             } catch (e) {}
           }
@@ -456,7 +537,7 @@ const YTSubscriptionService = (() => {
             (parsed.hostname !== 'www.youtube.com' && parsed.hostname !== 'youtube.com' && parsed.hostname !== 'm.youtube.com')) {
           return null;
         }
-        const m = parsed.pathname.match(/^\/(@[a-zA-Z0-9_.\-\u0080-\uFFFF]+|channel\/UC[a-zA-Z0-9_-]{22}|(?:c|user)\/[a-zA-Z0-9_.\-\u0080-\uFFFF]+)/);
+        const m = parsed.pathname.match(/^\/(@[a-zA-Z0-9_.%\-\u0080-\uFFFF]+|channel\/UC[a-zA-Z0-9_-]{22}|(?:c|user)\/[a-zA-Z0-9_.%\-\u0080-\uFFFF]+)/);
         return m ? `https://www.youtube.com/${m[1]}` : null;
       } catch (e) {
         return null;
@@ -500,46 +581,87 @@ const YTSubscriptionService = (() => {
     const cacheKey = clean.toLowerCase();
     const normHandleKey = cacheKey.replace(/^@/, '');
 
-    // 1. Check in-memory resolution cache
+    // 1. Check in-memory resolution cache (LRU touch on hit)
     const cached = resolvedChannelCache.get(cacheKey) || (normHandleKey ? resolvedChannelCache.get(normHandleKey) : null);
     if (cached && /^UC[a-zA-Z0-9_-]{22}$/.test(cached.id)) {
+      if (resolvedChannelCache.has(cacheKey)) {
+        resolvedChannelCache.delete(cacheKey);
+        resolvedChannelCache.set(cacheKey, cached);
+      }
       return cached;
+    }
+
+    // Check negative cache to avoid re-fetching dead/404 handles
+    if (isNegativeCached(cacheKey)) {
+      return null;
+    }
+
+    // Extract handle/UC token from full YouTube URL inputs so caches still hit
+    let normalizedInputToken = '';
+    if (/^https?:\/\//i.test(clean)) {
+      try {
+        const parsedInput = new URL(clean);
+        const pm = parsedInput.pathname.match(/^\/(@[^/?#]+|channel\/(UC[a-zA-Z0-9_-]{22}))/);
+        if (pm) {
+          normalizedInputToken = (pm[2] || pm[1]).toLowerCase();
+          const urlHit = resolvedChannelCache.get(normalizedInputToken) ||
+                         subscribedChannelIndex.get(normalizedInputToken);
+          if (urlHit && /^UC[a-zA-Z0-9_-]{22}$/.test(urlHit.id || '')) {
+            cacheResolvedChannelKeys(urlHit, cacheKey, normHandleKey);
+            return urlHit;
+          }
+        }
+      } catch (e) {}
     }
 
     // 2. O(1) lookup against indexed live subscribed channels in memory
     if (cachedSubscribedChannels && subscribedChannelIndex.size > 0) {
-      const matchedLive = subscribedChannelIndex.get(cacheKey) || (normHandleKey ? subscribedChannelIndex.get(normHandleKey) : null);
+      const matchedLive = subscribedChannelIndex.get(cacheKey) ||
+                          (normHandleKey ? subscribedChannelIndex.get(normHandleKey) : null) ||
+                          (normalizedInputToken ? subscribedChannelIndex.get(normalizedInputToken) : null);
       if (matchedLive && /^UC[a-zA-Z0-9_-]{22}$/.test(matchedLive.id || '')) {
         cacheResolvedChannelKeys(matchedLive, cacheKey, normHandleKey);
         return matchedLive;
       }
     }
 
-    // 3. O(1) lookup via WeakMap-indexed local YTFolderStorage channels (avoids O(N) Object.values scan)
-    const storage = getStorageInstance();
-    if (storage && typeof storage.getChannels === 'function') {
-      try {
-        const localChannels = await storage.getChannels();
-        if (localChannels && typeof localChannels === 'object') {
-          const direct = localChannels[clean] || localChannels[cacheKey] || localChannels[`@${normHandleKey}`];
-          if (direct && /^UC[a-zA-Z0-9_-]{22}$/.test(direct.id || '')) {
-            cacheResolvedChannelKeys(direct, cacheKey, normHandleKey);
-            return direct;
+    // 3. O(1) zero-IPC cached local YTFolderStorage index (invalidated via chrome.storage.onChanged)
+    if (hasStorageOnChangedListener && cachedLocalIndex && (Date.now() - cachedLocalIndexTime < LOCAL_INDEX_TTL_MS)) {
+      const fastLocalHit = cachedLocalIndex.get(cacheKey) ||
+                           (normHandleKey ? cachedLocalIndex.get(normHandleKey) : null) ||
+                           (normalizedInputToken ? cachedLocalIndex.get(normalizedInputToken) : null);
+      if (fastLocalHit && /^UC[a-zA-Z0-9_-]{22}$/.test(fastLocalHit.id || '')) {
+        cacheResolvedChannelKeys(fastLocalHit, cacheKey, normHandleKey);
+        return fastLocalHit;
+      }
+    } else {
+      const storage = getStorageInstance();
+      if (storage && typeof storage.getChannels === 'function') {
+        try {
+          const localChannels = await storage.getChannels();
+          if (localChannels && typeof localChannels === 'object') {
+            const direct = localChannels[clean] || localChannels[cacheKey] || localChannels[`@${normHandleKey}`];
+            if (direct && /^UC[a-zA-Z0-9_-]{22}$/.test(direct.id || '')) {
+              getOrBuildLocalChannelsIndex(localChannels);
+              cacheResolvedChannelKeys(direct, cacheKey, normHandleKey);
+              return direct;
+            }
+            const idx = getOrBuildLocalChannelsIndex(localChannels);
+            const localHit = idx ? (idx.get(cacheKey) || (normHandleKey ? idx.get(normHandleKey) : null) || (normalizedInputToken ? idx.get(normalizedInputToken) : null)) : null;
+            if (localHit && /^UC[a-zA-Z0-9_-]{22}$/.test(localHit.id || '')) {
+              cacheResolvedChannelKeys(localHit, cacheKey, normHandleKey);
+              return localHit;
+            }
           }
-          const idx = getOrBuildLocalChannelsIndex(localChannels);
-          const localHit = idx ? (idx.get(cacheKey) || (normHandleKey ? idx.get(normHandleKey) : null)) : null;
-          if (localHit && /^UC[a-zA-Z0-9_-]{22}$/.test(localHit.id || '')) {
-            cacheResolvedChannelKeys(localHit, cacheKey, normHandleKey);
-            return localHit;
-          }
-        }
-      } catch (e) {}
+        } catch (e) {}
+      }
     }
 
     let canonicalId = /^UC[a-zA-Z0-9_-]{22}$/.test(clean) ? clean : '';
     let handle = clean.startsWith('@') ? clean : '';
     let name = '';
     let avatarUrl = '';
+    let notFound = false;
 
     const url = buildSafeYouTubeChannelUrl(clean);
     if (!url) {
@@ -551,7 +673,9 @@ const YTSubscriptionService = (() => {
         credentials: 'include',
         headers: { 'Accept': 'text/html' }
       }, 10000);
-      if (resp.ok) {
+      if (resp.status === 404) {
+        notFound = true;
+      } else if (resp.ok) {
         const html = await resp.text();
 
         if (!canonicalId) {
@@ -559,17 +683,14 @@ const YTSubscriptionService = (() => {
                             html.match(/<meta\s+name="channelId"\s+content="([^"]+)"/i);
           if (metaMatch && metaMatch[1] && metaMatch[1].startsWith('UC')) {
             canonicalId = metaMatch[1];
-          } else {
-            const jsonMatch = html.match(/"channelId":"(UC[a-zA-Z0-9_-]{22})"/);
-            if (jsonMatch && jsonMatch[1]) canonicalId = jsonMatch[1];
           }
         }
 
-        // Title / Name
+        // Title / Name (decode HTML entities)
         const titleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
                            html.match(/<meta\s+name="title"\s+content="([^"]+)"/i);
         if (titleMatch && titleMatch[1]) {
-          name = titleMatch[1].replace(' - YouTube', '').trim();
+          name = decodeHtmlEntitiesBasic(titleMatch[1]).replace(' - YouTube', '').trim();
         }
 
         // Avatar
@@ -589,6 +710,11 @@ const YTSubscriptionService = (() => {
       console.warn('[YTSubscriptionService] Error resolving channel details for:', clean, err);
     }
 
+    if (notFound) {
+      setNegativeResolveCache(cacheKey);
+      return null;
+    }
+
     const result = {
       id: canonicalId || clean,
       name: name || handle || canonicalId || clean,
@@ -598,6 +724,8 @@ const YTSubscriptionService = (() => {
 
     if (/^UC[a-zA-Z0-9_-]{22}$/.test(result.id)) {
       cacheResolvedChannelKeys(result, cacheKey, normHandleKey, true);
+    } else {
+      setNegativeResolveCache(cacheKey);
     }
 
     return result;
@@ -884,7 +1012,7 @@ const YTSubscriptionService = (() => {
             foundInitialData = true;
             const htmlState = { continuationToken: null };
             extractChannelsFromBrowseData(parsed, channelIds, handles, channelsMap, htmlState);
-            continuationToken = htmlState.continuationToken || extractContinuationToken(parsed);
+            continuationToken = htmlState.continuationToken;
             break;
           }
         } catch (e) {}
@@ -927,8 +1055,14 @@ const YTSubscriptionService = (() => {
       const popup = a.openPopupAction?.popup;
       if (popup?.modalWithTitleAndButtonRenderer) {
         const contentStr = JSON.stringify(popup.modalWithTitleAndButtonRenderer);
-        if (/expired|sign in|登入|過期/i.test(contentStr)) {
+        if (/expired|sign in|登入|登录|過期|过期/i.test(contentStr)) {
           return { ok: false, error: 'SESSION_EXPIRED', details: 'YouTube 登入階段已過期，請重新登入' };
+        }
+      }
+      if (popup?.notificationActionRenderer?.responseText) {
+        const respTxt = extractTextValue(popup.notificationActionRenderer.responseText);
+        if (/error|failed|limit reached|couldn't|無法|失敗|上限/i.test(respTxt)) {
+          return { ok: false, error: 'ACTION_ERROR_NOTIFICATION', details: respTxt };
         }
       }
     }
@@ -936,23 +1070,31 @@ const YTSubscriptionService = (() => {
     if (isSubscribe) {
       const hasSubBtn = actions.some(a => a.updateSubscribeButtonAction?.subscribed === true);
       const hasGuideAdd = actions.some(a => !!a.addToGuideSectionAction);
-      const hasToast = actions.some(a => /subscription added|已訂閱/i.test(JSON.stringify(a.openPopupAction || '')));
-      const hasAttestation = actions.some(a => !!a.runAttestationCommand);
+      const hasToast = actions.some(a => {
+        const rt = extractTextValue(a.openPopupAction?.popup?.notificationActionRenderer?.responseText);
+        return rt && /subscription added|subscribed|已訂閱|已订阅/i.test(rt);
+      });
 
-      if (hasSubBtn || hasGuideAdd || hasToast || hasAttestation) {
+      if (hasSubBtn || hasGuideAdd || hasToast) {
         return { ok: true };
       }
     } else {
       const hasUnsubBtn = actions.some(a => a.updateSubscribeButtonAction?.subscribed === false);
       const hasGuideRemove = actions.some(a => !!a.removeFromGuideSectionAction);
+      const hasUnsubToast = actions.some(a => {
+        const rt = extractTextValue(a.openPopupAction?.popup?.notificationActionRenderer?.responseText);
+        return rt && /subscription removed|unsubscribed|已取消訂閱|已取消订阅/i.test(rt);
+      });
 
-      if (hasUnsubBtn || hasGuideRemove) {
+      if (hasUnsubBtn || hasGuideRemove || hasUnsubToast) {
         return { ok: true };
       }
     }
 
-    // Secondary indicator: presence of frameworkUpdates alongside mutation actions without errors
-    if (json.frameworkUpdates && actions.length > 0) {
+    // Secondary indicator: frameworkUpdates alongside safe mutation actions (no error popup or attestation challenge)
+    const hasOnlyAttestation = actions.length > 0 && actions.every(a => !!a.runAttestationCommand);
+    const hasPopupOnly = actions.length > 0 && actions.every(a => !!a.openPopupAction);
+    if (json.frameworkUpdates && actions.length > 0 && !hasOnlyAttestation && !hasPopupOnly) {
       return { ok: true };
     }
 
@@ -968,13 +1110,16 @@ const YTSubscriptionService = (() => {
     if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.query !== 'function' || typeof chrome.tabs.create !== 'function') {
       return null;
     }
+    if (acquireTabInFlight) {
+      return await acquireTabInFlight;
+    }
 
-    try {
-      const rawTabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
-      const tabs = sortYouTubeTabs(rawTabs);
+    acquireTabInFlight = (async () => {
+      try {
+        const rawTabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+        const tabs = sortYouTubeTabs(rawTabs).filter(t => t && t.id && !t.discarded && t.status === 'complete');
 
-      for (const t of tabs) {
-        if (t.id && (t.status === 'complete' || !t.discarded)) {
+        for (const t of tabs) {
           const isReady = await new Promise((resolve) => {
             const timer = setTimeout(() => resolve(false), 800);
             try {
@@ -996,39 +1141,62 @@ const YTSubscriptionService = (() => {
             return { tabId: t.id, isTemp: false };
           }
         }
-      }
 
-      const tempTab = await chrome.tabs.create({
-        url: 'https://www.youtube.com/',
-        active: false
-      });
+        const tempTab = await chrome.tabs.create({
+          url: 'https://www.youtube.com/',
+          active: false
+        });
 
-      await new Promise((resolve) => {
-        let done = false;
-        const listener = (tabId, changeInfo) => {
-          if (tabId === tempTab.id && changeInfo.status === 'complete') {
-            chrome.tabs.onUpdated.removeListener(listener);
-            if (!done) {
-              done = true;
-              setTimeout(resolve, 1200);
+        await new Promise((resolve) => {
+          let done = false;
+          let settleTimer = null;
+          const cleanup = () => {
+            if (typeof chrome.tabs.onUpdated?.removeListener === 'function') {
+              chrome.tabs.onUpdated.removeListener(onUpdated);
             }
-          }
-        };
-        chrome.tabs.onUpdated.addListener(listener);
-        setTimeout(() => {
-          chrome.tabs.onUpdated.removeListener(listener);
-          if (!done) {
+            if (typeof chrome.tabs.onRemoved?.removeListener === 'function') {
+              chrome.tabs.onRemoved.removeListener(onRemoved);
+            }
+            clearTimeout(hardTimer);
+            if (settleTimer) clearTimeout(settleTimer);
+          };
+          const finish = () => {
+            if (done) return;
             done = true;
+            cleanup();
             resolve();
+          };
+          const onUpdated = (tabId, changeInfo) => {
+            if (tabId === tempTab.id && changeInfo.status === 'complete') {
+              if (!settleTimer) {
+                settleTimer = setTimeout(finish, 900);
+              }
+            }
+          };
+          const onRemoved = (tabId) => {
+            if (tabId === tempTab.id) {
+              finish();
+            }
+          };
+          const hardTimer = setTimeout(finish, 8000);
+          if (typeof chrome.tabs.onUpdated?.addListener === 'function') {
+            chrome.tabs.onUpdated.addListener(onUpdated);
           }
-        }, 8000);
-      });
+          if (typeof chrome.tabs.onRemoved?.addListener === 'function') {
+            chrome.tabs.onRemoved.addListener(onRemoved);
+          }
+        });
 
-      return { tabId: tempTab.id, isTemp: true };
-    } catch (err) {
-      console.warn('[YTSubscriptionService] acquireExecutionTab error:', err);
-      return null;
-    }
+        return { tabId: tempTab.id, isTemp: true };
+      } catch (err) {
+        console.warn('[YTSubscriptionService] acquireExecutionTab error:', err);
+        return null;
+      } finally {
+        acquireTabInFlight = null;
+      }
+    })();
+
+    return await acquireTabInFlight;
   }
 
   /**
@@ -1043,9 +1211,10 @@ const YTSubscriptionService = (() => {
   }
 
   function buildInnerTubeHeaders(session, authHeader) {
+    const origin = getActiveOrigin();
     const headers = {
       'Content-Type': 'application/json',
-      'X-Origin': 'https://www.youtube.com',
+      'X-Origin': origin,
       'X-YouTube-Client-Name': '1',
       'X-YouTube-Client-Version': session.clientVersion,
       'X-Goog-AuthUser': session.sessionIndex || '0'
@@ -1074,7 +1243,8 @@ const YTSubscriptionService = (() => {
       return { success: false, error: 'MISSING_API_KEY', channelId: canonicalId };
     }
 
-    const authHeader = await getAuthHeader(session.cookies || session.sapisid, 'https://www.youtube.com');
+    const origin = getActiveOrigin();
+    const authHeader = await getAuthHeader(session.cookies || session.sapisid, origin);
     const headers = buildInnerTubeHeaders(session, authHeader);
 
     const payload = {
@@ -1109,19 +1279,7 @@ const YTSubscriptionService = (() => {
       const verified = verifySubscriptionResult(json, true);
 
       if (verified.ok) {
-        if (cachedSubscribedChannels) {
-          if (cachedSubscribedChannels.channelIds) {
-            cachedSubscribedChannels.channelIds.add(canonicalId);
-          }
-          if (cachedSubscribedChannels.channelsList && !cachedSubscribedChannels.channelsList.some(c => c.id === canonicalId)) {
-            cachedSubscribedChannels.channelsList.push({
-              id: canonicalId,
-              name: canonicalId,
-              handle: '',
-              avatarUrl: ''
-            });
-          }
-        }
+        syncCachedSubscriptionState(canonicalId, true);
         return { success: true, channelId: canonicalId, data: json };
       } else {
         if (verified.error === 'SESSION_EXPIRED' && !_isRetry) {
@@ -1147,7 +1305,8 @@ const YTSubscriptionService = (() => {
       return { success: false, error: 'MISSING_API_KEY', channelId: canonicalId };
     }
 
-    const authHeader = await getAuthHeader(session.cookies || session.sapisid, 'https://www.youtube.com');
+    const origin = getActiveOrigin();
+    const authHeader = await getAuthHeader(session.cookies || session.sapisid, origin);
     const headers = buildInnerTubeHeaders(session, authHeader);
 
     const payload = {
@@ -1182,14 +1341,7 @@ const YTSubscriptionService = (() => {
       const verified = verifySubscriptionResult(json, false);
 
       if (verified.ok) {
-        if (cachedSubscribedChannels) {
-          if (cachedSubscribedChannels.channelIds) {
-            cachedSubscribedChannels.channelIds.delete(canonicalId);
-          }
-          if (cachedSubscribedChannels.channelsList) {
-            cachedSubscribedChannels.channelsList = cachedSubscribedChannels.channelsList.filter(c => c.id !== canonicalId);
-          }
-        }
+        syncCachedSubscriptionState(canonicalId, false);
         if (!skipStorageSync) {
           const storage = getStorageInstance();
           if (storage && storage.removeChannelFromAllFolders) {
@@ -1213,17 +1365,75 @@ const YTSubscriptionService = (() => {
     }
   }
 
+  function syncCachedSubscriptionState(canonicalId, isSubscribed, handleHint = '') {
+    if (!cachedSubscribedChannels || !canonicalId) return;
+    const idLower = String(canonicalId).trim().toLowerCase();
+    const hNorm = handleHint ? String(handleHint).trim().toLowerCase().replace(/^@/, '') : '';
+    if (isSubscribed) {
+      if (cachedSubscribedChannels.channelIds) {
+        cachedSubscribedChannels.channelIds.add(canonicalId);
+      }
+      if (cachedSubscribedChannels.handles && hNorm) {
+        cachedSubscribedChannels.handles.add(hNorm);
+        cachedSubscribedChannels.handles.add('@' + hNorm);
+      }
+      if (cachedSubscribedChannels.channelsList && !cachedSubscribedChannels.channelsList.some(c => c.id === canonicalId)) {
+        const entry = { id: canonicalId, name: canonicalId, handle: hNorm ? '@' + hNorm : '', avatarUrl: '' };
+        cachedSubscribedChannels.channelsList.push(entry);
+        subscribedChannelIndex.set(idLower, entry);
+        if (hNorm) {
+          subscribedChannelIndex.set(hNorm, entry);
+          subscribedChannelIndex.set('@' + hNorm, entry);
+        }
+      }
+    } else {
+      if (cachedSubscribedChannels.channelIds) {
+        cachedSubscribedChannels.channelIds.delete(canonicalId);
+        cachedSubscribedChannels.channelIds.delete(idLower);
+      }
+      let removedHandle = hNorm;
+      if (cachedSubscribedChannels.channelsList) {
+        const existing = cachedSubscribedChannels.channelsList.find(c => c.id === canonicalId || (c.id && c.id.toLowerCase() === idLower));
+        if (existing && existing.handle && !removedHandle) {
+          removedHandle = String(existing.handle).trim().toLowerCase().replace(/^@/, '');
+        }
+        cachedSubscribedChannels.channelsList = cachedSubscribedChannels.channelsList.filter(c => !(c.id === canonicalId || (c.id && c.id.toLowerCase() === idLower)));
+      }
+      if (cachedSubscribedChannels.handles && removedHandle) {
+        cachedSubscribedChannels.handles.delete(removedHandle);
+        cachedSubscribedChannels.handles.delete('@' + removedHandle);
+      }
+      subscribedChannelIndex.delete(idLower);
+      if (removedHandle) {
+        subscribedChannelIndex.delete(removedHandle);
+        subscribedChannelIndex.delete('@' + removedHandle);
+      }
+    }
+  }
+
   /**
-   * Follows InnerTube browse continuation tokens up to 60 pages.
+   * Follows InnerTube browse continuation tokens up to 60 pages with cycle detection and transient retry.
    */
-  async function paginateInnerTubeContinuation(fetchUrl, headers, clientVersion, initialToken, channelIds, handles, channelsMap) {
+  async function paginateInnerTubeContinuation(fetchUrl, headers, clientVersion, initialToken, channelIds, handles, channelsMap, options = {}) {
     let continuationToken = initialToken;
     let pageCount = 0;
     const maxPages = 60; // Elevated to 60 pages (~4,000+ subscriptions)
     let paginationBroken = false;
     let fetchError = null;
+    const visitedTokens = new Set();
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+    const shouldAbort = typeof options.shouldAbort === 'function' ? options.shouldAbort : null;
 
     while (continuationToken && pageCount < maxPages) {
+      if (shouldAbort && shouldAbort()) {
+        paginationBroken = true;
+        fetchError = 'ABORTED_BY_USER';
+        break;
+      }
+      if (visitedTokens.has(continuationToken)) {
+        break; // Prevent 2-step token oscillation loops
+      }
+      visitedTokens.add(continuationToken);
       pageCount++;
       const contPayload = {
         context: {
@@ -1240,24 +1450,36 @@ const YTSubscriptionService = (() => {
       };
 
       try {
-        const contResp = await fetchWithTimeout(fetchUrl, {
-          method: 'POST',
-          headers,
-          credentials: 'include',
-          body: JSON.stringify(contPayload)
-        }, 12000);
+        let contResp = null;
+        let lastStatus = 0;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          contResp = await fetchWithTimeout(fetchUrl, {
+            method: 'POST',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify(contPayload)
+          }, 12000);
+          lastStatus = contResp.status;
+          if (contResp.ok || (lastStatus !== 429 && lastStatus < 500) || attempt === 2) {
+            break;
+          }
+          await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+        }
 
-        if (!contResp.ok) {
+        if (!contResp || !contResp.ok) {
           paginationBroken = true;
-          fetchError = `HTTP_${contResp.status}_AT_PAGE_${pageCount}`;
+          fetchError = `HTTP_${lastStatus}_AT_PAGE_${pageCount}`;
           break;
         }
 
         const contJson = await contResp.json();
         const contState = { continuationToken: null };
         extractChannelsFromBrowseData(contJson, channelIds, handles, channelsMap, contState);
-        const nextToken = contState.continuationToken || extractContinuationToken(contJson);
-        if (!nextToken || nextToken === continuationToken) {
+        if (onProgress) {
+          onProgress({ page: pageCount, channelCount: channelsMap.size, source: 'innertube' });
+        }
+        const nextToken = contState.continuationToken;
+        if (!nextToken || visitedTokens.has(nextToken)) {
           continuationToken = null;
           break;
         }
@@ -1384,7 +1606,7 @@ const YTSubscriptionService = (() => {
         const json = await resp.json();
         const browseState = { continuationToken: null };
         extractChannelsFromBrowseData(json, channelIds, handles, channelsMap, browseState);
-        const continuationToken = browseState.continuationToken || extractContinuationToken(json);
+        const continuationToken = browseState.continuationToken;
         const pageRes = await paginateInnerTubeContinuation(
           fetchUrl,
           headers,
@@ -1416,36 +1638,39 @@ const YTSubscriptionService = (() => {
 
         if (htmlResp.ok) {
           const html = await htmlResp.text();
+          const prevPrimaryCount = channelsMap.size;
+          const hadPrimaryPartialFailure = Boolean(fetchError) && prevPrimaryCount > 0;
           const htmlData = extractChannelsFromHtml(html);
+          const fallbackFoundCount = htmlData.channelsList ? htmlData.channelsList.length : 0;
           mergeDiscoveredChannels(channelIds, handles, channelsMap, htmlData);
 
           let fallbackComplete = false;
           let fallbackError = null;
 
           if (htmlData.continuationToken) {
-            const fallbackCfg = extractYtConfigFromText(html, {
-              apiKey: session.apiKey,
-              clientVersion: session.clientVersion,
-              visitorData: session.visitorData,
-              sessionIndex: session.sessionIndex,
-              delegatedSessionId: session.delegatedSessionId
-            });
+            // Seed empty fields so fresh config from /feed/channels HTML can replace stale session data
+            const fallbackCfg = extractYtConfigFromText(html, {});
             const contApiKey = fallbackCfg.apiKey || session.apiKey;
+            const contClientVersion = fallbackCfg.clientVersion || session.clientVersion;
+            const contVisitorData = fallbackCfg.visitorData || session.visitorData;
+            const contSessionIndex = fallbackCfg.sessionIndex || session.sessionIndex;
+            const contDelegatedId = fallbackCfg.delegatedSessionId || session.delegatedSessionId;
             if (contApiKey) {
               const contUrl = isYouTubePageContext()
                 ? `/youtubei/v1/browse?key=${contApiKey}`
                 : `https://www.youtube.com/youtubei/v1/browse?key=${contApiKey}`;
-              const contHeaders = headers || buildInnerTubeHeaders({
+              const contAuthHeader = authHeader || await getAuthHeader(session.cookies || session.sapisid, getActiveOrigin());
+              const contHeaders = buildInnerTubeHeaders({
                 ...session,
-                clientVersion: fallbackCfg.clientVersion || session.clientVersion,
-                visitorData: fallbackCfg.visitorData || session.visitorData,
-                sessionIndex: fallbackCfg.sessionIndex || session.sessionIndex,
-                delegatedSessionId: fallbackCfg.delegatedSessionId || session.delegatedSessionId
-              }, authHeader);
+                clientVersion: contClientVersion,
+                visitorData: contVisitorData,
+                sessionIndex: contSessionIndex,
+                delegatedSessionId: contDelegatedId
+              }, contAuthHeader);
               const contRes = await paginateInnerTubeContinuation(
                 contUrl,
                 contHeaders,
-                fallbackCfg.clientVersion || session.clientVersion,
+                contClientVersion,
                 htmlData.continuationToken,
                 channelIds,
                 handles,
@@ -1458,12 +1683,17 @@ const YTSubscriptionService = (() => {
               fallbackError = 'MISSING_API_KEY_FOR_CONTINUATION';
             }
           } else {
-            fallbackComplete = htmlData.foundInitialData;
+            // CRITICAL: Never treat an empty/partial HTML page as complete when primary InnerTube already fetched partial pages and failed
+            fallbackComplete = htmlData.foundInitialData && (!hadPrimaryPartialFailure || fallbackFoundCount >= prevPrimaryCount);
           }
 
           if (channelsMap.size > 0) {
             source = 'html_fallback';
-            isComplete = fallbackComplete;
+            if (hadPrimaryPartialFailure && fallbackFoundCount < prevPrimaryCount) {
+              isComplete = false;
+            } else {
+              isComplete = fallbackComplete;
+            }
             if (isComplete) {
               fetchError = null;
             } else if (fallbackError) {
@@ -1645,9 +1875,7 @@ const YTSubscriptionService = (() => {
         });
 
         if (response && response.success) {
-          if (cachedSubscribedChannels && cachedSubscribedChannels.channelIds) {
-            cachedSubscribedChannels.channelIds.add(canonicalId);
-          }
+          syncCachedSubscriptionState(canonicalId, true, String(channelIdOrHandle).startsWith('@') ? channelIdOrHandle : '');
         }
 
         return response;
@@ -1716,9 +1944,7 @@ const YTSubscriptionService = (() => {
         });
 
         if (response && response.success) {
-          if (cachedSubscribedChannels && cachedSubscribedChannels.channelIds) {
-            cachedSubscribedChannels.channelIds.delete(canonicalId);
-          }
+          syncCachedSubscriptionState(canonicalId, false, String(channelIdOrHandle).startsWith('@') ? channelIdOrHandle : '');
           if (!skipStorageSync) {
             const storage = getStorageInstance();
             if (storage && storage.removeChannelFromAllFolders) {
@@ -1755,8 +1981,14 @@ const YTSubscriptionService = (() => {
    * }
    */
   async function compareSubscriptions(channelsList, options = {}) {
-    const subsData = await fetchSubscribedChannels(false, options);
+    const forceRefresh = Boolean(options && options.forceRefresh);
+    const subsData = await fetchSubscribedChannels(forceRefresh, options);
     const { channelIds, handles, channelsList: liveChannelsList, isLoggedIn, isComplete = true, fetchError = null } = subsData;
+
+    const channelIdsLower = new Set();
+    for (const cid of channelIds) {
+      if (cid) channelIdsLower.add(String(cid).trim().toLowerCase());
+    }
 
     const subscribed = [];
     const unsubscribed = [];
@@ -1766,11 +1998,12 @@ const YTSubscriptionService = (() => {
 
     for (const ch of channelsList) {
       const id = ch.id ? String(ch.id).trim() : '';
-      const handle = ch.handle ? String(ch.handle).trim().toLowerCase() : '';
-      const normHandle = handle.replace(/^@/, '');
+      const idLower = id.toLowerCase();
+      const rawHandle = ch.handle ? String(ch.handle).trim().toLowerCase() : (id.startsWith('@') ? idLower : '');
+      const normHandle = rawHandle.replace(/^@/, '');
 
       if (id) {
-        backupIds.add(id.toLowerCase());
+        backupIds.add(idLower);
       }
       if (normHandle) {
         backupHandles.add(normHandle);
@@ -1778,9 +2011,9 @@ const YTSubscriptionService = (() => {
       }
 
       let isSub = false;
-      if (id && (channelIds.has(id) || channelIds.has(id.toLowerCase()))) {
+      if (id && (channelIds.has(id) || channelIdsLower.has(idLower))) {
         isSub = true;
-      } else if (handle && (handles.has(handle) || handles.has(`@${normHandle}`))) {
+      } else if (normHandle && (handles.has(rawHandle) || handles.has(normHandle) || handles.has(`@${normHandle}`))) {
         isSub = true;
       } else if (!isLoggedIn && ch.isSubscribed === true) {
         isSub = true;
@@ -1888,8 +2121,13 @@ const YTSubscriptionService = (() => {
           });
         }
 
-        // Respectful delay between requests to prevent rate-limiting
-        if (i < channels.length - 1) {
+        // Short-circuit immediately on fatal auth errors
+        if (res.error === 'SESSION_EXPIRED' || res.error === 'NOT_LOGGED_IN') {
+          break;
+        }
+
+        // Skip respectful delay on local validation failures; keep delay after network mutations
+        if (i < channels.length - 1 && res.error !== 'INVALID_CHANNEL_ID' && res.error !== 'MISSING_CHANNEL_ID') {
           await new Promise(r => setTimeout(r, delayMs));
         }
       }
@@ -1958,7 +2196,8 @@ const YTSubscriptionService = (() => {
           succeeded++;
           succeededChannels.push({
             ...ch,
-            id: res.channelId || ch.id || target
+            id: res.channelId || ch.id || target,
+            handle: ch.handle || (String(ch.id || '').startsWith('@') ? ch.id : '')
           });
         } else {
           failed++;
@@ -1980,7 +2219,11 @@ const YTSubscriptionService = (() => {
           });
         }
 
-        if (i < channels.length - 1) {
+        if (res.error === 'SESSION_EXPIRED' || res.error === 'NOT_LOGGED_IN') {
+          break;
+        }
+
+        if (i < channels.length - 1 && res.error !== 'INVALID_CHANNEL_ID' && res.error !== 'MISSING_CHANNEL_ID') {
           await new Promise(r => setTimeout(r, delayMs));
         }
       }
@@ -2019,6 +2262,7 @@ const YTSubscriptionService = (() => {
     extractYtConfigFromText,
     getAuthSession,
     clearSessionCache,
+    invalidateLocalChannelsIndex,
     buildSafeYouTubeChannelUrl,
     resolveChannelId,
     resolveChannelDetails,

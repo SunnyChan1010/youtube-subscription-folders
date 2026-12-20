@@ -472,9 +472,9 @@ html[dark] .yt-org-reset-btn:hover {
   background: var(--yt-spec-badge-chip-background, rgba(0, 0, 0, 0.05));
   color: var(--yt-spec-text-primary, #0f0f0f);
   outline: none;
-  width: 210px;
+  width: 220px;
   box-sizing: border-box;
-  transition: border-color 0.2s, width 0.2s, background-color 0.2s;
+  transition: border-color 0.2s, background-color 0.2s;
 }
 
 .yt-org-feed-search-input::placeholder {
@@ -496,7 +496,7 @@ html[dark] .yt-org-feed-search-input::placeholder {
 #yt-org-feed-search-input.yt-org-feed-search-input:focus,
 .yt-org-feed-search-input:focus {
   border-color: #ff0033;
-  width: 240px;
+  box-shadow: 0 0 0 2px rgba(255, 0, 51, 0.18);
 }
 
 /* Row 2: Chips Rail */
@@ -682,6 +682,8 @@ html[dark] .yt-org-chip.muted {
 .yt-org-chips-rail-wrap.yt-org-expanded .yt-org-chips-scroll {
   flex-wrap: wrap;
   overflow-x: visible;
+  max-height: 36vh;
+  overflow-y: auto;
   -webkit-mask-image: none;
   mask-image: none;
 }
@@ -1392,15 +1394,23 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
   width: 290px;
   max-height: 400px;
   overflow-y: auto;
-  background: #212121;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  overscroll-behavior: contain;
+  background: var(--yt-spec-menu-background, #ffffff);
+  border: 1px solid var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.16));
   border-radius: 12px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
   padding: 8px 0;
   z-index: 999999999 !important;
-  color: #f1f1f1;
+  color: var(--yt-spec-text-primary, #0f0f0f);
   display: none;
   font-family: "Roboto", "Arial", sans-serif;
+}
+
+html[dark] .yt-org-floating-dropdown {
+  background: var(--yt-spec-raised-background, #212121);
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.7);
+  color: var(--yt-spec-text-primary, #f1f1f1);
 }
 
 .yt-org-floating-dropdown.show {
@@ -1411,11 +1421,41 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
   padding: 8px 16px;
   font-size: 13px;
   font-weight: 600;
-  color: #aaaaaa;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--yt-spec-text-secondary, #606060);
+  border-bottom: 1px solid var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.1));
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+
+html[dark] .yt-org-dropdown-header {
+  color: #aaaaaa;
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+.yt-org-dropdown-close-btn {
+  background: transparent;
+  border: none;
+  color: #d9002b;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+html[dark] .yt-org-dropdown-close-btn {
+  color: #ff6b6b;
+}
+
+.yt-org-dropdown-close-btn:hover {
+  background: rgba(255, 0, 51, 0.12);
+}
+
+.yt-org-dropdown-search-wrap {
+  padding: 6px 14px 2px 14px;
 }
 
 .yt-org-dropdown-quick-add {
@@ -1423,20 +1463,27 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
   align-items: center;
   gap: 8px;
   padding: 8px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.08));
+  background: rgba(128, 128, 128, 0.05);
 }
 
 .yt-org-dropdown-quick-input {
   flex: 1;
-  background: rgba(0, 0, 0, 0.3);
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  width: 100%;
+  background: var(--yt-spec-badge-chip-background, rgba(0, 0, 0, 0.05));
+  border: 1px solid var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.16));
   border-radius: 6px;
-  color: #f1f1f1;
+  color: var(--yt-spec-text-primary, #0f0f0f);
   font-size: 12.5px;
   padding: 5px 8px;
   outline: none;
   box-sizing: border-box;
+}
+
+html[dark] .yt-org-dropdown-quick-input {
+  background: rgba(0, 0, 0, 0.3);
+  border-color: rgba(255, 255, 255, 0.15);
+  color: #f1f1f1;
 }
 
 .yt-org-dropdown-quick-input:focus {
@@ -1444,13 +1491,13 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
 }
 
 .yt-org-dropdown-quick-btn {
-  background: #ff0033;
+  background: #d9002b;
   color: #ffffff;
   border: none;
   border-radius: 6px;
   padding: 5px 10px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   transition: opacity 0.15s;
@@ -1472,7 +1519,7 @@ html[dark] .yt-org-channel-tagger-btn.has-folders {
 }
 
 .yt-org-dropdown-item:hover {
-  background-color: rgba(255, 255, 255, 0.1);
+  background-color: rgba(128, 128, 128, 0.14);
 }
 
 .yt-org-dropdown-item input[type="checkbox"] {
@@ -1571,14 +1618,18 @@ html[dark] .yt-org-pump-btn-secondary {
   justify-content: center;
   padding: 60px 20px;
   text-align: center;
-  color: #aaaaaa;
+  color: var(--yt-spec-text-secondary, #606060);
   font-size: 15px;
   gap: 14px;
   width: 100%;
 }
 
+html[dark] #yt-org-feed-empty-state {
+  color: var(--yt-spec-text-secondary, #aaaaaa);
+}
+
 .yt-org-empty-reset-btn {
-  background: #ff0033;
+  background: #d9002b;
   color: #ffffff;
   border: none;
   border-radius: 18px;
@@ -1590,7 +1641,7 @@ html[dark] .yt-org-pump-btn-secondary {
 }
 
 .yt-org-empty-reset-btn:hover {
-  background: #cc0000;
+  background: #b80024;
 }
 
 /* Sync Banner on /feed/channels */
@@ -1598,19 +1649,26 @@ html[dark] .yt-org-pump-btn-secondary {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: linear-gradient(90deg, #1f1f1f, #282828);
-  border: 1px solid rgba(255, 0, 51, 0.4);
+  flex-wrap: wrap;
+  background: var(--yt-spec-badge-chip-background, #f5f5f5);
+  border: 1px solid rgba(217, 0, 43, 0.35);
   border-radius: 12px;
   padding: 12px 20px;
   margin: 16px 24px;
-  color: #f1f1f1;
+  color: var(--yt-spec-text-primary, #0f0f0f);
   font-size: 14px;
   z-index: 50;
   gap: 16px;
 }
 
+html[dark] #yt-org-sync-banner {
+  background: linear-gradient(90deg, #1f1f1f, #282828);
+  border-color: rgba(255, 0, 51, 0.4);
+  color: #f1f1f1;
+}
+
 .yt-org-sync-btn {
-  background: #ff0033;
+  background: #d9002b;
   color: #fff;
   border: none;
   border-radius: 16px;
@@ -1626,30 +1684,112 @@ html[dark] .yt-org-pump-btn-secondary {
 }
 
 .yt-org-sync-btn:hover {
-  background: #cc0000;
+  background: #b80024;
 }
 
-/* Toast */
+/* Toast (Top-Layer popover="manual" with optional Undo action) */
 .yt-org-toast {
   position: fixed;
-  bottom: 24px;
-  right: 24px;
-  background: #282828;
+  inset: auto 24px 24px auto;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #212121;
   color: #ffffff;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  padding: 12px 20px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 11px 18px;
   border-radius: 10px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
-  font-size: 14px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  font-size: 13.5px;
   font-weight: 500;
-  z-index: 10000000;
+  z-index: 1000000000;
   opacity: 0;
   transform: translateY(12px);
-  transition: opacity 0.25s, transform 0.25s;
+  transition: opacity 0.2s, transform 0.2s;
   pointer-events: none;
+  max-width: min(440px, calc(100vw - 32px));
+}
+
+.yt-org-toast:not(.show) {
+  display: none;
 }
 
 .yt-org-toast.show {
+  display: flex;
   opacity: 1;
   transform: translateY(0);
+  pointer-events: auto;
+}
+
+.yt-org-toast-undo-btn {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ff8a8a;
+  border: 1px solid rgba(255, 138, 138, 0.45);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.yt-org-toast-undo-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* CSS Containment, Tagger Label, Focus-Visible & Responsive Rules */
+#yt-org-sidebar-section,
+#yt-org-feed-filter-container,
+.yt-org-popover {
+  contain: layout style;
+}
+
+.yt-org-picker-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
+}
+
+.yt-org-tagger-label {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+.yt-org-sidebar-header:focus-visible,
+.yt-org-folder-row:focus-visible,
+.yt-org-ctrl-btn:focus-visible,
+.yt-org-chip:focus-visible,
+.yt-org-rail-arrow:focus-visible,
+.yt-org-btn-icon:focus-visible,
+.yt-org-pump-btn:focus-visible,
+.yt-org-empty-reset-btn:focus-visible,
+.yt-org-sync-btn:focus-visible,
+.yt-org-toast-undo-btn:focus-visible,
+.yt-org-dropdown-close-btn:focus-visible,
+.yt-org-dropdown-quick-btn:focus-visible {
+  outline: 2px solid #ff0033;
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+  .yt-org-control-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  #yt-org-feed-search-input.yt-org-feed-search-input,
+  .yt-org-feed-search-input {
+    width: 100%;
+    min-width: 140px;
+    flex: 1 1 160px;
+  }
+  #yt-org-feed-pump-status,
+  .yt-org-feed-pump-status,
+  #yt-org-sync-banner {
+    margin-left: 12px;
+    margin-right: 12px;
+  }
 }

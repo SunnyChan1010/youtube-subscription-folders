@@ -9,22 +9,25 @@
 <body>
   <header class="popup-header">
     <div class="popup-title">
-      <img src="../icons/icon-48.png" alt="Logo" class="popup-title-icon" style="width: 20px; height: 20px; border-radius: 4px; object-fit: contain; vertical-align: middle; margin-right: 4px;" />
+      <img src="../icons/icon-48.png" alt="Logo" class="popup-title-icon" />
       <span>YouTube 訂閱分組</span>
     </div>
     <div class="popup-actions">
-      <button class="icon-btn" id="btn-sync-subs" title="同步 YouTube 訂閱頻道">🔄</button>
-      <button class="icon-btn" id="btn-open-feed" title="開啟 YouTube 訂閱動態牆">📺</button>
-      <button class="icon-btn" id="btn-open-options" title="管理分組與設定">⚙️</button>
+      <button type="button" class="icon-btn" id="btn-sync-subs" title="同步 YouTube 訂閱頻道" aria-label="同步 YouTube 訂閱頻道">🔄</button>
+      <button type="button" class="icon-btn" id="btn-open-feed" title="開啟 YouTube 訂閱動態牆" aria-label="開啟 YouTube 訂閱動態牆">📺</button>
+      <button type="button" class="icon-btn" id="btn-open-options" title="管理分組與設定" aria-label="管理分組與設定">⚙️</button>
     </div>
   </header>
 
   <div class="search-box-container">
-    <input type="text" class="search-input" id="search-input" placeholder="🔍 搜尋頻道或分組..." />
+    <input type="search" class="search-input" id="search-input" placeholder="🔍 搜尋頻道或分組（按 / 快速聚焦）..." aria-label="搜尋頻道或分組" />
   </div>
 
   <div class="stats-bar">
-    <span id="stats-text">載入中...</span>
+    <div class="stats-meta-wrap">
+      <span id="stats-text">載入中...</span>
+      <button type="button" class="stats-uncat-btn" id="btn-uncat-shortcut" style="display: none;" title="在管理後台整理未分類頻道"></button>
+    </div>
     <div class="stats-Quick-toggle">
       <label class="watched-toggle-label" title="在動態牆自動隱藏已看過的影片">
         <input type="checkbox" id="chk-hide-watched" />
@@ -52,11 +55,11 @@
   </div>
 
   <footer class="popup-footer">
-    <button class="btn-primary" id="btn-add-folder">
+    <button type="button" class="btn-primary" id="btn-add-folder">
       <span>➕</span>
       <span>新增分組</span>
     </button>
-    <button class="btn-secondary" id="btn-manage-all">
+    <button type="button" class="btn-secondary" id="btn-manage-all">
       <span>完整管理</span>
     </button>
   </footer>
